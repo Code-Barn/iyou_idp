@@ -109,7 +109,26 @@ class GraduationBindTest(TestCase):
         self.client.force_login(self.user)
         response = self._bind(_sign_vp(self.private_key, self.did_key, self.challenge))
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json()["error"], "did_key_already_bound")
+        body = response.json()
+        self.assertEqual(body["error"], "did_key_already_bound")
+        self.assertIn("Claim Primary Email", body["error_description"])
+        self.assertEqual(body["recovery_action"], "sign_in_sovereign_and_claim_email")
+        self.assertEqual(body["recovery_url"], "/auth/login/")
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_sovereign)
+
+    def test_bind_rejects_did_key_bound_to_inactive_user_with_409(self) -> None:
+        User.objects.create_user(
+            email="inactive@iyou.me",
+            custodial_did=self.did_key,
+            is_active=False,
+        )
+        self.client.force_login(self.user)
+        response = self._bind(_sign_vp(self.private_key, self.did_key, self.challenge))
+        self.assertEqual(response.status_code, 409)
+        body = response.json()
+        self.assertEqual(body["error"], "did_key_already_bound")
+        self.assertEqual(body["recovery_action"], "sign_in_sovereign_and_claim_email")
         self.user.refresh_from_db()
         self.assertFalse(self.user.is_sovereign)
 

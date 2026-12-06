@@ -13,17 +13,27 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+from datetime import timedelta
 import json
 import uuid
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from django.contrib.sessions.models import Session
 from django.core import mail
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 from oidc_provider.models import RSAKey as OIDCRSAKey
 
-from auth_bridge.models import FederatedIdentity, LinkedEmail, User
+from auth_bridge.models import (
+    FederatedIdentity,
+    LinkedEmail,
+    PasskeyCredential,
+    SovereignInfrastructureLease,
+    User,
+)
+from auth_bridge.oidc import custom_id_token_claims, custom_userinfo_claims
 from auth_bridge.pipeline import process_oauth_identity
 from auth_bridge.resilient_cache import cache
 
@@ -224,10 +234,14 @@ class PrimaryEmailClaimTest(TestCase):
         self.claimant = User.objects.create_user(
             email=None,
             custodial_did=f"did:key:claimant-{uuid.uuid4().hex}",
+            is_sovereign=True,
+            account_tier="sovereign",
         )
         self.other_user = User.objects.create_user(
             email="other_primary@iyou.me",
             custodial_did=f"did:key:other-{uuid.uuid4().hex}",
+            is_sovereign=True,
+            account_tier="sovereign",
         )
 
     def _challenge(self, email: str):
@@ -278,13 +292,13 @@ class PrimaryEmailClaimTest(TestCase):
     def test_challenge_rejected_for_email_claimed_in_user_or_linked_email(self) -> None:
         self.client.force_login(self.claimant)
         user_claim = self._challenge(self.other_user.email)
-        self.assertEqual(user_claim.status_code, 409)
-        self.assertEqual(user_claim.json()["error"], "email_already_claimed")
+        self.assertEqual(user_claim.status_code, 403)
+        self.assertEqual(user_claim.json()["error"], "cannot_merge_sovereign_account")
 
         LinkedEmail.objects.create(user=self.other_user, email="linked_claim@iyou.me", label="work")
         linked_claim = self._challenge("linked_claim@iyou.me")
-        self.assertEqual(linked_claim.status_code, 409)
-        self.assertEqual(linked_claim.json()["error"], "email_already_claimed")
+        self.assertEqual(linked_claim.status_code, 403)
+        self.assertEqual(linked_claim.json()["error"], "cannot_merge_sovereign_account")
 
     def test_verify_rejects_wrong_otp_and_other_user(self) -> None:
         email = "otp_guard@iyou.me"
@@ -329,3 +343,185 @@ class PrimaryEmailClaimTest(TestCase):
         self.assertEqual(response.json()["error"], "email_already_claimed")
         self.claimant.refresh_from_db()
         self.assertIsNone(self.claimant.email)
+
+    def test_primary_claim_consolidates_managed_free_user_matched_by_email(self) -> None:
+        managed_uuid = uuid.uuid4()
+        managed_did = f"did:web:iyou.me:user:{managed_uuid}"
+        managed_email = "managed_owner@iyou.me"
+        managed_user = User.objects.create_user(
+            email=managed_email,
+            custodial_did=managed_did,
+            is_sovereign=False,
+            account_tier="managed_free",
+            email_verified=True,
+        )
+        fed = FederatedIdentity.objects.create(
+            user=managed_user,
+            provider="google",
+            provider_user_id="google-managed-primary-1",
+        )
+        passkey = PasskeyCredential.objects.create(
+            user=managed_user,
+            credential_id=b"managed-passkey-cred-01",
+            public_key_cose=b"managed-cose-bytes-01",
+            sign_count=2,
+            transports=["internal"],
+        )
+        extra_linked = LinkedEmail.objects.create(
+            user=managed_user,
+            email="extra_managed_alias@iyou.me",
+            label="work",
+            is_public=True,
+        )
+        lease = SovereignInfrastructureLease.objects.create(
+            user=managed_user,
+            is_active=True,
+            expires_at=timezone.now() + timedelta(days=30),
+        )
+
+        source_client = Client()
+        source_client.force_login(managed_user)
+        source_session_key = source_client.session.session_key
+        self.assertIsNotNone(source_session_key)
+
+        self.client.force_login(self.claimant)
+        challenge = self._challenge(managed_email)
+        self.assertEqual(challenge.status_code, 200)
+        cbody = challenge.json()
+        self.assertTrue(cbody["success"])
+        self.assertEqual(cbody["action"], "primary_merge_confirmation_required")
+        self.assertEqual(len(mail.outbox), 1)
+
+        cached = json.loads(cache.get(f"primary_merge_otp:{managed_email}"))
+        self.assertEqual(cached["source_user_id"], str(managed_user.id))
+        self.assertEqual(cached["dest_user_id"], str(self.claimant.id))
+
+        verified = self._verify(managed_email, cached["otp"])
+        self.assertEqual(verified.status_code, 200)
+        vbody = verified.json()
+        self.assertTrue(vbody["success"])
+        self.assertTrue(vbody["consolidated"])
+        self.assertEqual(vbody["email"], managed_email)
+        self.assertEqual(vbody["label"], "primary")
+        self.assertEqual(vbody["graduated_from_did"], managed_did)
+        self.assertEqual(vbody["transferred_linked_emails"], 1)
+        self.assertEqual(vbody["transferred_passkeys"], 1)
+
+        vc = vbody["vc"]
+        self.assertEqual(vc["type"], ["VerifiableCredential", "EmailOwnershipCredential"])
+        self.assertEqual(vc["credentialSubject"]["id"], self.claimant.custodial_did)
+        self.assertEqual(vc["credentialSubject"]["email"], managed_email)
+        self.assertEqual(vc["credentialSubject"]["label"], "primary")
+        self.assertIn("proof", vc)
+
+        managed_user.refresh_from_db()
+        self.assertIsNone(managed_user.email)
+        self.assertFalse(managed_user.is_active)
+        self.assertEqual(managed_user.merged_into, self.claimant)
+
+        self.claimant.refresh_from_db()
+        self.assertEqual(self.claimant.email, managed_email)
+        self.assertTrue(self.claimant.email_verified)
+        self.assertIsNotNone(self.claimant.email_verified_at)
+        self.assertEqual(self.claimant.graduated_from_did, managed_did)
+
+        fed.refresh_from_db()
+        self.assertEqual(fed.user, self.claimant)
+        passkey.refresh_from_db()
+        self.assertEqual(passkey.user, self.claimant)
+        extra_linked.refresh_from_db()
+        self.assertEqual(extra_linked.user, self.claimant)
+        lease.refresh_from_db()
+        self.assertEqual(lease.user, self.claimant)
+        self.assertFalse(Session.objects.filter(session_key=source_session_key).exists())
+        self.assertIsNone(cache.get(f"primary_merge_otp:{managed_email}"))
+
+        userinfo = custom_userinfo_claims({}, self.claimant)
+        id_token = custom_id_token_claims({}, self.claimant)
+        self.assertEqual(userinfo["graduated_from_did"], managed_did)
+        self.assertEqual(id_token["graduated_from_did"], managed_did)
+
+        did_doc_resp = self.client.get(f"/user/{managed_uuid}/did.json")
+        self.assertEqual(did_doc_resp.status_code, 200)
+        did_doc = did_doc_resp.json()
+        self.assertEqual(did_doc["id"], managed_did)
+        self.assertIn(self.claimant.custodial_did, did_doc["alsoKnownAs"])
+
+    def test_primary_claim_consolidates_managed_free_user_matched_by_linked_email(self) -> None:
+        managed_did = f"did:web:iyou.me:user:{uuid.uuid4()}"
+        original_email = "original_managed@iyou.me"
+        linked_email = "alias_to_claim@iyou.me"
+        managed_user = User.objects.create_user(
+            email=original_email,
+            custodial_did=managed_did,
+            is_sovereign=False,
+            account_tier="managed_free",
+            email_verified=True,
+        )
+        LinkedEmail.objects.create(
+            user=managed_user,
+            email=linked_email,
+            label="work",
+            is_public=False,
+        )
+
+        self.client.force_login(self.claimant)
+        challenge = self._challenge(linked_email)
+        self.assertEqual(challenge.status_code, 200)
+        self.assertEqual(challenge.json()["action"], "primary_merge_confirmation_required")
+
+        cached = json.loads(cache.get(f"primary_merge_otp:{linked_email}"))
+        verified = self._verify(linked_email, cached["otp"])
+        self.assertEqual(verified.status_code, 200)
+        vbody = verified.json()
+        self.assertTrue(vbody["consolidated"])
+        self.assertEqual(vbody["email"], linked_email)
+        self.assertEqual(vbody["transferred_linked_emails"], 1)
+
+        managed_user.refresh_from_db()
+        self.assertIsNone(managed_user.email)
+        self.assertFalse(managed_user.is_active)
+        self.assertEqual(managed_user.merged_into, self.claimant)
+
+        self.claimant.refresh_from_db()
+        self.assertEqual(self.claimant.email, linked_email)
+        self.assertEqual(self.claimant.graduated_from_did, managed_did)
+        self.assertFalse(LinkedEmail.objects.filter(email=linked_email).exists())
+
+        preserved = LinkedEmail.objects.get(user=self.claimant, email=original_email)
+        self.assertEqual(preserved.label, "alias")
+        self.assertFalse(preserved.is_public)
+
+    def test_primary_merge_rejects_wrong_otp_and_user_mismatch(self) -> None:
+        managed_email = "guard_managed@iyou.me"
+        managed_user = User.objects.create_user(
+            email=managed_email,
+            custodial_did=f"did:web:iyou.me:user:{uuid.uuid4()}",
+            is_sovereign=False,
+            account_tier="managed_free",
+        )
+
+        self.client.force_login(self.claimant)
+        self._challenge(managed_email)
+        cached = json.loads(cache.get(f"primary_merge_otp:{managed_email}"))
+
+        wrong_otp = "000000" if cached["otp"] != "000000" else "111111"
+        wrong_resp = self._verify(managed_email, wrong_otp)
+        self.assertEqual(wrong_resp.status_code, 400)
+        self.assertEqual(wrong_resp.json()["error"], "invalid_otp")
+
+        bystander = User.objects.create_user(
+            email=None,
+            custodial_did=f"did:key:bystander-{uuid.uuid4().hex}",
+            is_sovereign=True,
+            account_tier="sovereign",
+        )
+        self.client.force_login(bystander)
+        mismatch_resp = self._verify(managed_email, cached["otp"])
+        self.assertEqual(mismatch_resp.status_code, 403)
+        self.assertEqual(mismatch_resp.json()["error"], "user_mismatch")
+
+        managed_user.refresh_from_db()
+        self.assertTrue(managed_user.is_active)
+        self.assertEqual(managed_user.email, managed_email)
+        self.assertIsNone(managed_user.merged_into)

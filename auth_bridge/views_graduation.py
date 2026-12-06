@@ -62,6 +62,15 @@ X25519_KEY_SIZE = 32
 ED25519_SIGNATURE_SIZE = 64
 BIND_CHALLENGE_TTL_SECONDS = 300
 SOVEREIGN_DID_PREFIX = "did:key:"
+DID_KEY_ALREADY_BOUND_EXTRA: dict[str, Any] = {
+    "error_description": (
+        "This sovereign did:key is already linked to an existing iyou account. "
+        "Sign in with your sovereign did:key (via iyou_home or iyou_mobile) "
+        "and use Claim Primary Email in the Email Locker to consolidate this managed account."
+    ),
+    "recovery_action": "sign_in_sovereign_and_claim_email",
+    "recovery_url": "/auth/login/",
+}
 
 
 class GraduationProtocolError(ValueError):
@@ -302,8 +311,8 @@ def graduate_confirm(request: HttpRequest) -> HttpResponse:
         )
         if derived_key is None or derived_key != vault_key:
             return _error("invalid_new_did", 400)
-        if User.objects.filter(custodial_did=new_did, is_active=True).exclude(pk=user.pk).exists():
-            return _error("did_key_already_bound", 409)
+        if User.objects.filter(custodial_did=new_did).exclude(pk=user.pk).exists():
+            return _error("did_key_already_bound", 409, DID_KEY_ALREADY_BOUND_EXTRA)
 
     try:
         with transaction.atomic():
@@ -361,8 +370,8 @@ def graduate_bind(request: HttpRequest) -> HttpResponse:
     holder_did = verify_did_key_vp(vp, challenge)
     if holder_did is None:
         return _error("invalid_vp", 401)
-    if User.objects.filter(custodial_did=holder_did, is_active=True).exclude(pk=user.pk).exists():
-        return _error("did_key_already_bound", 409)
+    if User.objects.filter(custodial_did=holder_did).exclude(pk=user.pk).exists():
+        return _error("did_key_already_bound", 409, DID_KEY_ALREADY_BOUND_EXTRA)
 
     previous_did = user.custodial_did
     try:
@@ -397,5 +406,8 @@ def graduate_bind(request: HttpRequest) -> HttpResponse:
     })
 
 
-def _error(error: str, status: int) -> HttpResponse:
-    return JsonResponse({"error": error}, status=status)
+def _error(error: str, status: int, extra: dict[str, Any] | None = None) -> HttpResponse:
+    body: dict[str, Any] = {"error": error}
+    if extra:
+        body.update(extra)
+    return JsonResponse(body, status=status)

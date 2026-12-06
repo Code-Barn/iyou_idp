@@ -36,13 +36,21 @@ from django.views.decorators.csrf import csrf_exempt
 import jwt
 from oidc_provider.models import RSAKey
 
-from .models import FederatedIdentity, LinkedEmail
+from .models import FederatedIdentity, LinkedEmail, PasskeyCredential, SovereignInfrastructureLease
 from .resilient_cache import cache
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
 
 VALID_LABELS = {"personal", "work", "alias"}
+
+
+def _is_sovereign_user(user: Any) -> bool:
+    return bool(
+        user.is_sovereign
+        or user.account_tier == "sovereign"
+        or (user.custodial_did or "").startswith("did:key:")
+    )
 
 
 def issue_email_ownership_credential(user: Any, email: str, label: str) -> dict[str, Any]:
@@ -561,10 +569,87 @@ class ClaimPrimaryEmailChallengeView(View):
         except ValidationError:
             return JsonResponse({"error": "invalid_email", "error_description": "Invalid email address format."}, status=400)
 
-        if User.objects.filter(email=email).exists() or LinkedEmail.objects.filter(email=email).exists():
-            return JsonResponse({"error": "email_already_claimed"}, status=409)
+        target_user = User.objects.filter(email=email).first()
+        linked_match = LinkedEmail.objects.select_related("user").filter(email=email).first()
+        source_user = target_user or (linked_match.user if linked_match else None)
+
+        if source_user is not None:
+            if _is_sovereign_user(source_user):
+                return JsonResponse(
+                    {
+                        "error": "cannot_merge_sovereign_account",
+                        "message": "Sovereign accounts cannot be merged via the web tier.",
+                    },
+                    status=403,
+                )
+            if not source_user.is_active or source_user.id == request.user.id:
+                return JsonResponse({"error": "email_already_claimed"}, status=409)
+
+            otp = "".join(secrets.choice("0123456789") for _ in range(6))
+            cache.delete(f"email_primary_otp:{email}")
+            cache.set(
+                f"primary_merge_otp:{email}",
+                json.dumps(
+                    {
+                        "source_user_id": str(source_user.id),
+                        "dest_user_id": str(request.user.id),
+                        "otp": otp,
+                    }
+                ),
+                timeout=300,
+            )
+
+            subject = f"Your iyou account consolidation code: {otp}"
+            message = (
+                f"Your verification code to consolidate {email} into your active iyou session "
+                f"({request.user.custodial_did}) and set it as your primary email is: {otp}\n\n"
+                f"Confirming this code will transfer your logins, passkeys, and linked emails from {email} "
+                f"into your Sovereign identity.\n\n"
+                f"This code will expire in 5 minutes.\n\n"
+                f"— The iyou Identity Team\n"
+            )
+            html_message = (
+                f"<div style='font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px;'>"
+                f"<h2 style='color: #111827; margin-bottom: 16px;'>iyou Account Consolidation</h2>"
+                f"<p style='color: #4b5563; font-size: 15px;'>Your verification code to consolidate <strong>{email}</strong> and claim it as your primary email is:</p>"
+                f"<div style='background: #f3f4f6; border-radius: 8px; padding: 16px; text-align: center; margin: 24px 0;'>"
+                f"<span style='font-size: 32px; font-weight: 700; letter-spacing: 6px; font-family: monospace; color: #4f46e5;'>{otp}</span>"
+                f"</div>"
+                f"<p style='color: #6b7280; font-size: 13px;'>Confirming this code will consolidate this managed account into your Sovereign identity and transfer all linked logins and passkeys.</p>"
+                f"<p style='color: #6b7280; font-size: 13px;'>This code will expire in 5 minutes.</p>"
+                f"<hr style='border: none; border-top: 1px solid #e5e7eb; margin: 24px 0 16px;'>"
+                f"<p style='color: #6b7280; font-size: 13px; margin: 0;'>— The iyou Identity Team</p>"
+                f"</div>"
+            )
+            from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "info@iyou.me")
+            try:
+                send_mail(
+                    subject=subject,
+                    message=message,
+                    from_email=from_email,
+                    recipient_list=[email],
+                    html_message=html_message,
+                    fail_silently=False,
+                )
+            except Exception:
+                logger.exception("Failed to dispatch primary account consolidation OTP to %s", email)
+
+            logger.info(
+                "PRIMARY ACCOUNT MERGE OTP DISPATCHED: source_email=%s source_user=%s dest_user=%s",
+                email,
+                source_user.id,
+                request.user.id,
+            )
+            return JsonResponse(
+                {
+                    "success": True,
+                    "action": "primary_merge_confirmation_required",
+                    "message": "Account consolidation code dispatched to existing account.",
+                }
+            )
 
         otp = "".join(secrets.choice("0123456789") for _ in range(6))
+        cache.delete(f"primary_merge_otp:{email}")
         cache.set(
             f"email_primary_otp:{email}",
             json.dumps({"user_id": str(request.user.id), "otp": otp}),
@@ -612,6 +697,128 @@ class VerifyPrimaryEmailView(View):
                 status=400,
             )
 
+        merge_cached_raw = cache.get(f"primary_merge_otp:{email}")
+        if merge_cached_raw:
+            cached = json.loads(merge_cached_raw) if isinstance(merge_cached_raw, str) else merge_cached_raw
+            if str(cached.get("dest_user_id", "")) != str(request.user.id):
+                return JsonResponse(
+                    {"error": "user_mismatch", "error_description": "Consolidation code does not belong to current session."},
+                    status=403,
+                )
+            if not hmac.compare_digest(otp, str(cached.get("otp", ""))):
+                return JsonResponse({"error": "invalid_otp", "error_description": "Invalid consolidation code."}, status=400)
+
+            source_user_id = cached.get("source_user_id")
+            try:
+                with transaction.atomic():
+                    dest_user = User.objects.select_for_update().get(pk=request.user.pk)
+                    source_user = User.objects.select_for_update().filter(id=source_user_id).first()
+
+                    if dest_user.email:
+                        return JsonResponse({"error": "primary_already_claimed"}, status=409)
+                    if not source_user or source_user.id == dest_user.id or not source_user.is_active:
+                        return JsonResponse({"error": "source_user_not_found"}, status=404)
+                    if _is_sovereign_user(source_user):
+                        return JsonResponse(
+                            {
+                                "error": "cannot_merge_sovereign_account",
+                                "message": "Sovereign accounts cannot be merged via the web tier.",
+                            },
+                            status=403,
+                        )
+                    if User.objects.filter(email=email).exclude(pk=source_user.pk).exists():
+                        return JsonResponse({"error": "email_already_claimed"}, status=409)
+
+                    source_did = source_user.custodial_did
+                    source_previous_email = source_user.email
+
+                    source_user.email = None
+                    source_user.is_active = False
+                    source_user.merged_into = dest_user
+                    source_user.save(update_fields=["email", "is_active", "merged_into", "updated_at"])
+
+                    LinkedEmail.objects.filter(email=email).delete()
+
+                    dest_user.email = email
+                    dest_user.email_verified = True
+                    dest_user.email_verified_at = timezone.now()
+                    update_fields = ["email", "email_verified", "email_verified_at", "updated_at"]
+                    if (
+                        dest_user.is_sovereign
+                        and (source_did or "").startswith("did:web:")
+                        and not dest_user.graduated_from_did
+                    ):
+                        dest_user.graduated_from_did = source_did
+                        update_fields.append("graduated_from_did")
+                    dest_user.save(update_fields=update_fields)
+
+                    FederatedIdentity.objects.filter(user=source_user).update(user=dest_user)
+                    transferred_passkey_count = PasskeyCredential.objects.filter(user=source_user).update(user=dest_user)
+
+                    transferred_linked_count = 0
+                    for linked in LinkedEmail.objects.filter(user=source_user):
+                        if linked.email.lower() == email:
+                            linked.delete()
+                            continue
+                        if LinkedEmail.objects.filter(user=dest_user, email=linked.email).exists():
+                            linked.delete()
+                            continue
+                        linked.user = dest_user
+                        linked.save(update_fields=["user"])
+                        transferred_linked_count += 1
+
+                    if source_previous_email and source_previous_email.lower() != email:
+                        LinkedEmail.objects.update_or_create(
+                            email=source_previous_email.lower(),
+                            defaults={
+                                "user": dest_user,
+                                "label": "alias",
+                                "is_public": False,
+                            },
+                        )
+                        transferred_linked_count += 1
+
+                    if not SovereignInfrastructureLease.objects.filter(user=dest_user).exists():
+                        SovereignInfrastructureLease.objects.filter(user=source_user).update(user=dest_user)
+
+                    cache.delete(f"user_auth_method:{source_user.id}")
+                    try:
+                        for sess in Session.objects.filter(expire_date__gte=timezone.now()):
+                            decoded = sess.get_decoded()
+                            if str(decoded.get("_auth_user_id", "")) == str(source_user.id):
+                                sess.delete()
+                    except Exception:
+                        logger.warning(
+                            "Failed to scan session store during primary consolidation for user %s",
+                            source_user.id,
+                        )
+            except IntegrityError:
+                return JsonResponse({"error": "email_already_claimed"}, status=409)
+
+            cache.delete(f"primary_merge_otp:{email}")
+            vc = issue_email_ownership_credential(dest_user, email, "primary")
+            logger.info(
+                "PRIMARY ACCOUNT CONSOLIDATED: source_user=%s (%s) merged into dest_user=%s (%s) primary_email=%s",
+                source_user.id,
+                source_did,
+                dest_user.id,
+                dest_user.custodial_did,
+                email,
+            )
+            return JsonResponse(
+                {
+                    "success": True,
+                    "consolidated": True,
+                    "email": email,
+                    "label": "primary",
+                    "graduated_from_did": dest_user.graduated_from_did,
+                    "transferred_linked_emails": transferred_linked_count,
+                    "transferred_passkeys": transferred_passkey_count,
+                    "vc": vc,
+                    "message": "Account consolidated and primary email claimed.",
+                }
+            )
+
         cached_raw = cache.get(f"email_primary_otp:{email}")
         if not cached_raw:
             return JsonResponse(
@@ -633,6 +840,8 @@ class VerifyPrimaryEmailView(View):
 
         try:
             with transaction.atomic():
+                if request.user.email:
+                    return JsonResponse({"error": "primary_already_claimed"}, status=409)
                 if User.objects.filter(email=email).exists() or LinkedEmail.objects.filter(email=email).exists():
                     return JsonResponse({"error": "email_already_claimed"}, status=409)
                 request.user.email = email

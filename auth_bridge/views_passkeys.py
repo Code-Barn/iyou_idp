@@ -208,7 +208,15 @@ def passkey_authenticate_complete(request: HttpRequest) -> HttpResponse:
 
     user_handle = extract_user_handle(payload)
     if user_handle is not None and user_handle != row.user.id.bytes:
-        return JsonResponse({"error": "user_handle_mismatch"}, status=400)
+        is_merged_source = (
+            len(user_handle) == 16
+            and User.objects.filter(
+                id=uuid.UUID(bytes=user_handle),
+                merged_into_id=row.user.id,
+            ).exists()
+        )
+        if not is_merged_source:
+            return JsonResponse({"error": "user_handle_mismatch"}, status=400)
 
     row.sign_count = max(new_count, 0)
     row.last_used_at = timezone.now()

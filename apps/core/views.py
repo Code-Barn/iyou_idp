@@ -96,9 +96,9 @@ def did_web_root_document(request: Any) -> JsonResponse:
 def did_web_user_document(request: Any, user_uuid: Any) -> JsonResponse:
     User = get_user_model()
     did = f"{managed_did_namespace()}:{user_uuid}"
-    user = User.objects.filter(custodial_did=did).first()
+    user = User.objects.filter(graduated_from_did=did, is_active=True).first()
     if user is None:
-        user = User.objects.filter(graduated_from_did=did).first()
+        user = User.objects.filter(custodial_did=did).first()
     if user is None:
         return JsonResponse({"error": "not_found"}, status=404)
 

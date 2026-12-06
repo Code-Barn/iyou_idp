@@ -107,6 +107,14 @@ class EmailLockerUITest(TestCase):
         self.assertIn("Claim &amp; Lock Additional Email", content)
         self.assertIn("+ Register Device Passkey", content)
         self.assertIn("Export W3C Credential", content)
+        self.assertIn('id="email-consolidation-guidance"', content)
+        self.assertIn("Have an earlier email or OAuth account?", content)
+        self.assertIn(
+            "Passkeys unlock your browser sessions across *.iyou.me without needing to open iyou_home.",
+            content,
+        )
+        self.assertIn('id="claim-email-label"', content)
+        self.assertIn('id="merge-warning-text"', content)
 
     def test_landing_route_renders_dashboard_for_authenticated_user(self) -> None:
         self.client.force_login(self.user)

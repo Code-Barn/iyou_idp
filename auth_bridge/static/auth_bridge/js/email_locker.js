@@ -59,6 +59,7 @@
         const step2 = document.getElementById('claim-step2-container');
         const step1Error = document.getElementById('claim-step1-error');
         const step2Error = document.getElementById('claim-step2-error');
+        const emailLabel = document.getElementById('claim-email-label');
         const emailInput = document.getElementById('claim-email-input');
         const labelSelect = document.getElementById('claim-label-select');
         const sendBtn = document.getElementById('claim-send-code-btn');
@@ -67,24 +68,39 @@
         const backBtn = document.getElementById('claim-back-btn');
         const targetEmailDisplay = document.getElementById('claim-target-email');
         const mergeWarningBadge = document.getElementById('merge-warning-badge');
+        const mergeWarningText = document.getElementById('merge-warning-text');
         const mergeAliasContainer = document.getElementById('merge-alias-label-container');
         const mergeAliasInput = document.getElementById('merge-alias-label-input');
         const labelContainer = document.getElementById('claim-label-container');
 
         if (!modal || (!openBtn && !primaryOpenBtn)) return;
 
+        const SECONDARY_MERGE_WARNING = 'This email is associated with an existing standalone account. Consolidating will transfer all linked logins to your current account.';
+        const PRIMARY_MERGE_WARNING = 'This email belongs to an existing managed account. Confirming the code will consolidate its logins, passkeys, and linked emails into your Sovereign identity and set this address as your primary email.';
+
         let isMergeMode = false;
         let isPrimaryMode = false;
+
+        function getVerifyButtonText() {
+            if (isPrimaryMode && isMergeMode) return 'Consolidate & Claim Primary';
+            if (isPrimaryMode) return 'Verify & Claim';
+            return isMergeMode ? 'Consolidate Account' : 'Verify & Lock';
+        }
 
         function resetForm() {
             isMergeMode = false;
             isPrimaryMode = false;
             if (modalTitle) modalTitle.textContent = 'Claim & Lock Email';
+            if (emailLabel) emailLabel.textContent = 'Secondary Email Address';
             if (labelContainer) labelContainer.classList.remove('hidden');
-            if (emailInput) emailInput.value = '';
+            if (emailInput) {
+                emailInput.value = '';
+                emailInput.placeholder = 'colleague@work.com';
+            }
             if (labelSelect) labelSelect.value = 'personal';
             if (otpInput) otpInput.value = '';
             if (mergeAliasInput) mergeAliasInput.value = 'alias';
+            if (mergeWarningText) mergeWarningText.textContent = SECONDARY_MERGE_WARNING;
             if (mergeWarningBadge) mergeWarningBadge.classList.add('hidden');
             if (mergeAliasContainer) mergeAliasContainer.classList.add('hidden');
             if (step1Error) {
@@ -117,6 +133,8 @@
             openModal();
             isPrimaryMode = true;
             if (modalTitle) modalTitle.textContent = 'Claim Primary Email';
+            if (emailLabel) emailLabel.textContent = 'Primary Email Address';
+            if (emailInput) emailInput.placeholder = 'you@example.com';
             if (labelContainer) labelContainer.classList.add('hidden');
             if (verifyBtn) verifyBtn.textContent = 'Verify & Claim';
         }
@@ -137,12 +155,14 @@
         if (backBtn) {
             backBtn.addEventListener('click', () => {
                 isMergeMode = false;
-                isPrimaryMode = false;
-                if (labelContainer) labelContainer.classList.remove('hidden');
-                if (modalTitle) modalTitle.textContent = 'Claim & Lock Email';
+                if (labelContainer) labelContainer.classList.toggle('hidden', isPrimaryMode);
+                if (modalTitle) modalTitle.textContent = isPrimaryMode ? 'Claim Primary Email' : 'Claim & Lock Email';
+                if (emailLabel) emailLabel.textContent = isPrimaryMode ? 'Primary Email Address' : 'Secondary Email Address';
+                if (emailInput) emailInput.placeholder = isPrimaryMode ? 'you@example.com' : 'colleague@work.com';
+                if (mergeWarningText) mergeWarningText.textContent = SECONDARY_MERGE_WARNING;
                 if (mergeWarningBadge) mergeWarningBadge.classList.add('hidden');
                 if (mergeAliasContainer) mergeAliasContainer.classList.add('hidden');
-                if (verifyBtn) verifyBtn.textContent = 'Verify & Lock';
+                if (verifyBtn) verifyBtn.textContent = getVerifyButtonText();
                 if (step2) step2.classList.add('hidden');
                 if (step1) step1.classList.remove('hidden');
                 if (step2Error) step2Error.classList.add('hidden');
@@ -202,19 +222,28 @@
                         return;
                     }
 
-                    if (data.action === 'merge_confirmation_required') {
+                    if (data.action === 'primary_merge_confirmation_required') {
+                        isMergeMode = true;
+                        if (modalTitle) modalTitle.textContent = 'Consolidate & Claim Primary Email';
+                        if (mergeWarningText) mergeWarningText.textContent = PRIMARY_MERGE_WARNING;
+                        if (mergeWarningBadge) mergeWarningBadge.classList.remove('hidden');
+                        if (mergeAliasContainer) mergeAliasContainer.classList.add('hidden');
+                        if (verifyBtn) verifyBtn.textContent = getVerifyButtonText();
+                    } else if (data.action === 'merge_confirmation_required') {
                         isMergeMode = true;
                         if (modalTitle) modalTitle.textContent = 'Account Consolidation Mode';
+                        if (mergeWarningText) mergeWarningText.textContent = SECONDARY_MERGE_WARNING;
                         if (mergeWarningBadge) mergeWarningBadge.classList.remove('hidden');
                         if (mergeAliasContainer) mergeAliasContainer.classList.remove('hidden');
                         if (mergeAliasInput && !mergeAliasInput.value) mergeAliasInput.value = 'alias';
-                        if (verifyBtn) verifyBtn.textContent = 'Consolidate Account';
+                        if (verifyBtn) verifyBtn.textContent = getVerifyButtonText();
                     } else {
                         isMergeMode = false;
                         if (modalTitle) modalTitle.textContent = isPrimaryMode ? 'Claim Primary Email' : 'Claim & Lock Email';
+                        if (mergeWarningText) mergeWarningText.textContent = SECONDARY_MERGE_WARNING;
                         if (mergeWarningBadge) mergeWarningBadge.classList.add('hidden');
                         if (mergeAliasContainer) mergeAliasContainer.classList.add('hidden');
-                        if (verifyBtn) verifyBtn.textContent = isPrimaryMode ? 'Verify & Claim' : 'Verify & Lock';
+                        if (verifyBtn) verifyBtn.textContent = getVerifyButtonText();
                     }
 
                     if (targetEmailDisplay) targetEmailDisplay.textContent = email;
@@ -280,16 +309,24 @@
                             step2Error.classList.remove('hidden');
                         }
                         verifyBtn.disabled = false;
-                        verifyBtn.textContent = isPrimaryMode
-                            ? 'Verify & Claim'
-                            : (isMergeMode ? 'Consolidate Account' : 'Verify & Lock');
+                        verifyBtn.textContent = getVerifyButtonText();
                         return;
                     }
 
                     if (isPrimaryMode) {
+                        const wasPrimaryMerge = isMergeMode || Boolean(data.consolidated);
+                        const transferredLinked = Number(data.transferred_linked_emails || 0);
+                        const transferredPasskeys = Number(data.transferred_passkeys || 0);
                         closeModal();
                         updatePrimaryRow(email);
-                        showToast(`Primary email ${email} claimed and verified!`);
+                        showToast(
+                            wasPrimaryMerge
+                                ? (data.message || `Account consolidated and ${email} claimed as your primary email!`)
+                                : `Primary email ${email} claimed and verified!`
+                        );
+                        if (transferredLinked > 0 || transferredPasskeys > 0) {
+                            setTimeout(() => window.location.reload(), 1200);
+                        }
                         return;
                     }
 
@@ -319,9 +356,7 @@
                     }
                 } finally {
                     verifyBtn.disabled = false;
-                    verifyBtn.textContent = isPrimaryMode
-                        ? 'Verify & Claim'
-                        : (isMergeMode ? 'Consolidate Account' : 'Verify & Lock');
+                    verifyBtn.textContent = getVerifyButtonText();
                 }
             });
         }

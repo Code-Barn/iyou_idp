@@ -301,6 +301,28 @@ class PasskeyAuthenticationTest(PasskeyCeremonyBase):
         self.assertEqual(json.loads(response.content)["error"], "user_handle_mismatch")
         self.assertIsNone(self.client.session.get("_auth_user_id"))
 
+    def test_transferred_passkey_authenticates_with_merged_source_user_handle(self) -> None:
+        dest_user = User.objects.create_user(
+            email="sovereign_dest@iyou.me",
+            custodial_did="did:key:z6MkTransferredPasskeyDest",
+            is_sovereign=True,
+            account_tier="sovereign",
+            show_legal_disclaimer=False,
+        )
+        source_user_handle = bytes(self.user.id.bytes)
+        PasskeyCredential.objects.filter(user=self.user).update(user=dest_user)
+        self.user.email = None
+        self.user.is_active = False
+        self.user.merged_into = dest_user
+        self.user.save(update_fields=["email", "is_active", "merged_into"])
+
+        _, response = self._assert_credential(user_handle=source_user_handle)
+        self.assertEqual(response.status_code, 200)
+        body = json.loads(response.content)
+        self.assertEqual(body["status"], "authenticated")
+        self.assertEqual(body["did"], dest_user.custodial_did)
+        self.assertEqual(self.client.session.get("_auth_user_id"), str(dest_user.id))
+
     def test_passkey_auth_method_and_legal_disclaimer_routing(self) -> None:
         self.user.show_legal_disclaimer = True
         self.user.save(update_fields=["show_legal_disclaimer"])
