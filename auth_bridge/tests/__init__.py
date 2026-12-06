@@ -652,7 +652,7 @@ class SatelliteRosterTest(TestCase):
         from oidc_provider.models import Client as OIDCClient
 
         call_command("seed_clients")
-        self.assertEqual(OIDCClient.objects.count(), 24)
+        self.assertEqual(OIDCClient.objects.count(), 25)
 
         help_client = OIDCClient.objects.get(client_id="iyou-help-satellite-client")
         self.assertEqual(help_client.name, "iyou_help (Mutual Aid)")
@@ -687,13 +687,30 @@ class SatelliteRosterTest(TestCase):
         self.assertEqual(chat_client.scope, ["openid", "profile", "email"])
         self.assertIn("code", [rt.value for rt in chat_client.response_types.all()])
 
+        meet_client = OIDCClient.objects.get(client_id="iyou-meet-satellite-client")
+        self.assertEqual(meet_client.name, "iyou_meet (Video & Rendezvous)")
+        self.assertEqual(meet_client.client_type, "public")
+        self.assertEqual(meet_client.client_secret, "")
+        self.assertEqual(meet_client.jwt_alg, "RS256")
+        self.assertFalse(meet_client.require_consent)
+        self.assertIn("https://meet.iyou.me/oidc/callback/", meet_client.redirect_uris)
+        self.assertIn("http://127.0.0.1:8018/oidc/callback/", meet_client.redirect_uris)
+        self.assertIn("http://localhost:8018/oidc/callback/", meet_client.redirect_uris)
+        self.assertIn("https://meet.iyou.me/", meet_client.post_logout_redirect_uris)
+        self.assertIn("http://127.0.0.1:8018/", meet_client.post_logout_redirect_uris)
+
         link_client = OIDCClient.objects.get(client_id="iyou-link-satellite-client")
         self.assertEqual(link_client.name, "iyou_link")
         self.assertEqual(link_client.client_type, "public")
         self.assertEqual(link_client.client_secret, "")
+        self.assertFalse(link_client.require_consent)
         self.assertIn("https://link.iyou.me/oidc/callback/", link_client.redirect_uris)
+        self.assertIn("http://127.0.0.1:8032/oidc/callback/", link_client.redirect_uris)
+        self.assertIn("http://localhost:8032/oidc/callback/", link_client.redirect_uris)
         self.assertIn("http://127.0.0.1:8005/oidc/callback/", link_client.redirect_uris)
         self.assertIn("https://link.iyou.me/", link_client.post_logout_redirect_uris)
+        self.assertIn("http://127.0.0.1:8032/", link_client.post_logout_redirect_uris)
+        self.assertIn("http://localhost:8032/", link_client.post_logout_redirect_uris)
         self.assertIn("http://127.0.0.1:8005/", link_client.post_logout_redirect_uris)
 
         show_client = OIDCClient.objects.get(client_id="iyou-show-satellite-client")
@@ -746,14 +763,14 @@ class SatelliteRosterTest(TestCase):
 
         # Verify idempotency by running seed_clients a second time
         call_command("seed_clients")
-        self.assertEqual(OIDCClient.objects.count(), 24)
+        self.assertEqual(OIDCClient.objects.count(), 25)
 
     def test_all_clients_permit_root_post_logout_redirect(self):
         from django.core.management import call_command
         from oidc_provider.models import Client as OIDCClient
 
         call_command("seed_clients")
-        self.assertEqual(OIDCClient.objects.count(), 24)
+        self.assertEqual(OIDCClient.objects.count(), 25)
         for client in OIDCClient.objects.all():
             self.assertIn("https://iyou.me/", client.post_logout_redirect_uris)
 

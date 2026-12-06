@@ -1650,8 +1650,9 @@ class SSOPreferenceView(View):
 
 
 def _prompt_none_redirect(request: HttpRequest, error: str, error_description: str = "Authentication interaction required.") -> HttpResponse:
-    client_id = request.GET.get("client_id", "")
-    redirect_uri = request.GET.get("redirect_uri", "")
+    source = request.POST if request.method == "POST" else request.GET
+    client_id = source.get("client_id") or request.GET.get("client_id", "")
+    redirect_uri = source.get("redirect_uri") or request.GET.get("redirect_uri", "")
     try:
         client = Client.objects.get(client_id=client_id)
     except Client.DoesNotExist:
@@ -1659,7 +1660,7 @@ def _prompt_none_redirect(request: HttpRequest, error: str, error_description: s
     if redirect_uri not in client.redirect_uris:
         return JsonResponse({"error": "invalid_request", "error_description": "Invalid redirect_uri."}, status=400)
     params = {"error": error, "error_description": error_description}
-    state = request.GET.get("state", "")
+    state = source.get("state") or request.GET.get("state", "")
     if state:
         params["state"] = state
     delim = "&" if "?" in redirect_uri else "?"
@@ -1698,8 +1699,12 @@ class SovereignAuthorizeView(AuthorizeView):
         response = super().dispatch(request, *args, **kwargs)
         return apply_sec008_headers(response)
 
-    def get(self, request, *args, **kwargs):
-        prompt_raw = request.GET.get("prompt") or ""
+    def _enforce_authorize_gates(self, request: HttpRequest) -> HttpResponse | None:
+        prompt_raw = (
+            (request.POST.get("prompt") if request.method == "POST" else None)
+            or request.GET.get("prompt")
+            or ""
+        )
         prompt_tokens = set(prompt_raw.split())
         prompt_none = "none" in prompt_tokens
         if prompt_none and len(prompt_tokens) > 1:
@@ -1712,7 +1717,17 @@ class SovereignAuthorizeView(AuthorizeView):
         if "login" in prompt_tokens:
             if getattr(request.user, "is_authenticated", False):
                 django_logout(request)
-            stripped_next = strip_prompt_login(request.get_full_path())
+            full_path = request.get_full_path()
+            if "prompt" in parse_qs(urlparse(full_path).query):
+                stripped_next = strip_prompt_login(full_path)
+            elif request.method == "POST":
+                resume_params = {
+                    k: v for k, v in request.POST.items()
+                    if k not in ("prompt", "allow", "csrfmiddlewaretoken")
+                }
+                stripped_next = f"{request.path}?{urlencode(resume_params)}" if resume_params else request.path
+            else:
+                stripped_next = full_path
             login_url = f"{reverse('auth_bridge:login')}?{urlencode({'next': stripped_next})}"
             return HttpResponseRedirect(login_url)
 
@@ -1746,17 +1761,12 @@ class SovereignAuthorizeView(AuthorizeView):
                     status=403,
                 )
 
-        if getattr(request.user, "is_authenticated", False):
             if prompt_none and not _did_passes_gate(request, request.user.custodial_did):
                 return _prompt_none_redirect(request, "interaction_required")
             gate_resp = _gate_response(request, request.user.custodial_did)
             if gate_resp is not None:
                 return gate_resp
 
-            # Server-side Legal Gate: never issue an authorization code until
-            # the user has affirmatively acknowledged the Sovereign Network
-            # Terms & Node Operator Policy. Preserve the original authorize
-            # request (full query string) so the flow resumes after ack.
             if getattr(request.user, "show_legal_disclaimer", True):
                 if prompt_none:
                     return _prompt_none_redirect(request, "interaction_required")
@@ -1777,9 +1787,19 @@ class SovereignAuthorizeView(AuthorizeView):
                         urlencode({"next": request.get_full_path()}),
                     )
                     return HttpResponseRedirect(age_gate_url)
+            return None
 
-        if prompt_none and not getattr(request.user, "is_authenticated", False):
+        if prompt_none:
             return _prompt_none_redirect(request, "login_required")
+        if request.method == "POST":
+            login_url = f"{reverse('auth_bridge:login')}?{urlencode({'next': request.get_full_path()})}"
+            return HttpResponseRedirect(login_url)
+        return None
+
+    def get(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
+        gate_response = self._enforce_authorize_gates(request)
+        if gate_response is not None:
+            return gate_response
 
         authorize = self.authorize_endpoint_class(request)
 
@@ -1808,6 +1828,10 @@ class SovereignAuthorizeView(AuthorizeView):
         return super().get(request, *args, **kwargs)
 
     def post(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
+        gate_response = self._enforce_authorize_gates(request)
+        if gate_response is not None:
+            return gate_response
+
         authorize = self.authorize_endpoint_class(request)
         try:
             authorize.validate_params()

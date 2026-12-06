@@ -730,6 +730,12 @@
             statusEl.textContent = 'Generating challenge…';
             const challengeDisplay = document.getElementById('community-challenge-display');
             if (challengeDisplay) challengeDisplay.classList.add('hidden');
+            const deepLinkBtn = document.getElementById('mobileDeepLinkBtn');
+            if (deepLinkBtn) {
+                deepLinkBtn.href = '#';
+                deepLinkBtn.classList.add('hidden');
+                deepLinkBtn.classList.remove('inline-flex');
+            }
             const refreshQrBtn = document.getElementById('refreshCommunityQrBtn');
             if (refreshQrBtn) refreshQrBtn.classList.add('hidden');
 
@@ -751,6 +757,13 @@
                 const oobUri = 'iyouauth://sign?ch=' + encodeURIComponent(communityChallengeId)
                              + '&url=' + encodeURIComponent(window.location.origin)
                              + '&next=' + encodeURIComponent(btoa(currentNextUrl));
+
+                const deepLinkBtn = document.getElementById('mobileDeepLinkBtn');
+                if (deepLinkBtn) {
+                    deepLinkBtn.href = oobUri;
+                    deepLinkBtn.classList.remove('hidden');
+                    deepLinkBtn.classList.add('inline-flex');
+                }
 
                 qrContainer.innerHTML = '';
                 const qrCanvas = document.createElement('canvas');

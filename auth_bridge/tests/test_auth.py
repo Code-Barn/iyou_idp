@@ -631,6 +631,14 @@ class PassiveLoginLoadAndExplicitActionTest(TestCase):
         self.assertIn("activateTab(activeIdx);", html)
         self.assertIn("initCommunityTab()", html)
 
+    def test_login_page_community_tab_renders_mobile_deep_link_cta(self):
+        response = self.client.get(reverse("auth_bridge:login"))
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode("utf-8")
+        self.assertIn('id="mobileDeepLinkBtn"', html)
+        self.assertIn("Open in iyou_mobile", html)
+        self.assertIn("deepLinkBtn.href = oobUri;", html)
+
 
 class SSOHintCookieTest(TestCase):
     def setUp(self):

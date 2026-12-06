@@ -92,6 +92,8 @@ env = environ.Env(
             "http://localhost:8030",
             "http://127.0.0.1:8031",
             "http://localhost:8031",
+            "http://127.0.0.1:8032",
+            "http://localhost:8032",
         ],
     ),
     DATABASE_URL=(str, "sqlite:///db.sqlite3"),

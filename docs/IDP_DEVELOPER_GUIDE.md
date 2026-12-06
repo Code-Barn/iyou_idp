@@ -960,8 +960,8 @@ The handshake has several protection layers:
 | GET | `/auth/challenge-status/<uuid>/` | Polling — returns `{solved, redirect_url}` when mobile has signed |
 | POST | `/auth/managed-login/` | Tier 1 Managed Login — validates email/password, JIT creates custodial `did:web`, verifies airlock & GDPR gates, logs in via `DIDAuthBackend`, and preserves OIDC redirect continuity |
 | GET | `/auth/logout/` | Global logout — flushes the session, clears `idp_csrftoken` + `iyou_sso_hint`, defaults to `/` (only local-relative `?next=` accepted) |
-| POST | `/auth/email/primary/challenge/` | Claim Primary Email — validates an unclaimed `did:key:` account, anti-squatting check across `User.email` + `LinkedEmail.email`, dispatches 6-digit OTP (300s TTL) |
-| POST | `/auth/email/primary/verify/` | Claim Primary Email — verifies OTP, atomically sets `User.email` / `email_verified` / `email_verified_at`, returns W3C `EmailOwnershipCredential` |
+| POST | `/auth/email/primary/challenge/` | Claim Primary Email — validates an unclaimed `did:key:` account; rejects sovereign owners with `403 cannot_merge_sovereign_account`, dispatches `primary_merge_otp` (`action: primary_merge_confirmation_required`) for active non-sovereign `User`/`LinkedEmail` owners, or dispatches standard `email_primary_otp` (`action: primary_claim_challenge_sent`) |
+| POST | `/auth/email/primary/verify/` | Claim Primary Email — verifies standard or consolidation OTP; atomically consolidates absorbed `managed_free` accounts (clears source email, deactivates & sets `merged_into`, sets `graduated_from_did`, transfers `FederatedIdentity`, `PasskeyCredential`, `LinkedEmail`, and `SovereignInfrastructureLease`), sets `User.email`/`email_verified`, and returns signed W3C `EmailOwnershipCredential` |
 | POST | `/auth/sso-preference/` | Toggle `iyou_sso_hint` / `iyou_sso_opt_out` cookies for the "Auto-sign in across ecosystem apps" preference |
 | GET/POST | `/auth/oauth/initiate/<provider>/` | Tier 1 OAuth — generates state, redirects to provider |
 | GET/POST | `/auth/oauth/callback/<provider>/` | Tier 1 OAuth — validates state, exchanges code, authenticates |
@@ -989,7 +989,7 @@ and `graduated_from_did` = retired `did:web` in userinfo, ID-token, and
 |--------|------|-------------|
 | POST | `/api/v1/identity/graduate/export/` | Seals the managed Ed25519 private seed to a client ephemeral X25519 key (session + CSRF required) |
 | POST | `/api/v1/identity/graduate/confirm/` | Verifies Ed25519 receipt, atomically promotes `is_sovereign`, records `graduated_from_did`, transitions `sub` when `new_did` is supplied, and shreds the Vault key (session + CSRF required) |
-| POST | `/api/v1/identity/graduate/bind/` | Direct wallet binding — verifies a signed W3C VP + challenge from the new `did:key`, rejects keys bound to other active users (409), atomically promotes and shreds the Vault key (session + CSRF required) |
+| POST | `/api/v1/identity/graduate/bind/` | Direct wallet binding — verifies a signed W3C VP + challenge from the new `did:key`, rejects keys bound to any other user (active or inactive) with actionable `409 did_key_already_bound` (`error_description`, `recovery_action`, `recovery_url` directing the user to sign in with `did:key` and use Claim Primary Email), atomically promotes and shreds the Vault key (session + CSRF required) |
 | GET | `/.well-known/did.json` | Root `did:web` DID document |
 | GET | `/user/<uuid>/did.json` | Managed-user DID document; includes `alsoKnownAs: ["did:key:…"]` for graduated identities |
 
@@ -1268,28 +1268,27 @@ placement strategy to avoid page-layout shift:
 
   | Group | Variants |
   |-------|----------|
-  | Windows | GUI installer, portable ZIP |
-  | macOS   | Intel DMG, Apple Silicon DMG |
-  | Linux   | AppImage, deb package |
+  | Windows | NSIS installer (`.exe`) |
+  | macOS   | Disk image (`.dmg`) |
+  | Linux   | Debian (`.deb`), AppImage, RedHat/Fedora (`.rpm`) |
 
-  Each variant lists three download sources:
-  1. **GitHub Releases** — pinned to the **v0.2.0** tag:
-     `https://github.com/Code-Barn/iyou_home/releases/download/v0.2.0/`
+  Each release surfaces three distribution channels (hydrated live from GitHub `releases/latest` by `download_modal.js`, with fallback metadata pinned to **v0.2.19** in `apps/core/context_processors.py`, `_download_modal.html`, and `download_modal.js`):
+  1. **GitHub Releases** — fallback pinned to **v0.2.19**:
+     `https://github.com/Code-Barn/iyou_home/releases/download/v0.2.19/`
      with the asset matrix below
-  2. **Magnet torrent link** (clicked → copies to clipboard via `navigator.clipboard.writeText`)
-  3. **IPFS gateway** (placeholder)
+  2. **BitTorrent / Magnet** — `.torrent` download + BTIH magnet link (clicked → copies to clipboard via `navigator.clipboard.writeText`)
+  3. **IPFS Gateway** — Web3 gateway mirror (`https://ipfs.io/ipfs/QmcBiR9iL3LwQrYHJrk675iifBxvnM2kdCHrSsr5v5bJfh/`)
 
   | OS | Asset |
   |----|-------|
-  | Windows (installer) | `iyou-home_0.2.0_x64-setup.exe` |
-  | Windows (portable) | `iyou-home_0.2.0_x64_portable.zip` |
-  | macOS (Apple Silicon) | `iyou-home_0.2.0_aarch64.dmg` |
-  | macOS (Intel) | `iyou-home_0.2.0_x64.dmg` |
-  | Linux (AppImage) | `iyou-home_0.2.0_amd64.AppImage` |
-  | Linux (deb) | `iyou-home_0.2.0_amd64.deb` |
+  | Windows (installer) | `iyou-home_0.2.19_x64-setup.exe` |
+  | macOS (DMG) | `iyou-home_0.2.19_x64.dmg` |
+  | Linux (deb) | `iyou-home_0.2.19_amd64.deb` |
+  | Linux (AppImage) | `iyou-home_0.2.19_amd64.AppImage` |
+  | Linux (rpm) | `iyou-home-0.2.19-1.x86_64.rpm` |
+  | P2P Bundle | `iyou-home_0.2.19.torrent` |
 
-  Magnet and IPFS links still carry placeholder hashes until the v0.2.0
-  torrent/IPFS pins are published.
+  Published SHA-256 verification sums for Windows, macOS, Debian, and AppImage are displayed directly inside the modal with a verification link to the `v0.2.19` GitHub release tag.
 
 - The Linux section header uses a static Tux SVG (`auth_bridge/static/auth_bridge/img/Tux.svg`).
 
@@ -1647,11 +1646,11 @@ curl -sI https://iyou.me/static/auth_bridge/js/download_modal.js | head -5
 
 ## Troubleshooting [L634-675]
 
-### Signature Verification & Emergency Bypass (SEC-001)
+### Signature Verification, RFC 8785 JCS Parity & Emergency Bypass (SEC-001 / SEC-003)
 
 **Symptom:** `401 {"error": "Invalid cryptographic signature."}` during authentication
 
-Under SEC-001 hardening, `IDP_ALLOW_EMERGENCY_BYPASS` defaults to `False`. The IdP strictly requires valid cryptographic signature verification (either via Python Ed25519 or Rust `verify_vp`). Even with `DEBUG=True`, challenge-nonce-only bypass is disabled.
+Under SEC-001 hardening, `IDP_ALLOW_EMERGENCY_BYPASS` defaults to `False`. The IdP strictly requires valid cryptographic signature verification over the full canonical VP payload (via Python Ed25519 using `auth_bridge/jcs.py` or the Rust `did_rust` `verify_vp` bridge). Unbound raw-challenge/hash signatures are rejected (`401`). Emergency nonce-only bypass can only activate when **both** `DEBUG=True` and `IDP_ALLOW_EMERGENCY_BYPASS=True`; enabling `IDP_ALLOW_EMERGENCY_BYPASS=True` with `DEBUG=False` is rejected at runtime and flagged by Django security system check `auth_bridge.E001`. Under SEC-003, `auth_bridge/jcs.py` implements 1:1 RFC 8785 JCS canonicalization (UTF-16BE key sort, raw UTF-8 strings, ECMAScript float formatting) matching `crates/did_rust/src/canonical.rs`.
 
 If cryptographic verification fails:
 1. Verify the client is signing the exact payload with key order `@context`, `type`, `holder`, `challenge`, `verifiableCredential`, `issuer`.
@@ -1801,7 +1800,7 @@ in `INSTALLED_APPS`.
   `redirect_uri`, plus cross-subdomain `iyou_sso_hint` signaling (2026-11-19)
 - ✅ **Sovereign `did:key:` posture promotion** — `evaluate_sovereign_admin_posture`
   plus migration `0014_did_key_rows_to_sovereign` (2026-11-18)
-- ⬜ Add OIDC `prompt=login` support to force re-authentication
+- ✅ **OIDC `prompt=login` forced re-authentication** — strips `prompt=login`, logs out active sessions, and routes through `/auth/login/` on both `GET` and `POST` (`596533e`, 2026-11-19)
 - ✅ **Passkey Tab 2 login UI** — discoverable WebAuthn ceremony wired in `_tab_managed.html` with OIDC continuity (`213d6a7`, 2026-11-19)
 
 ### Long-term Goals [L685-694]

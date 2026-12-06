@@ -767,6 +767,7 @@ class SEC008AuthorizeHardeningTests(TestCase):
         self.assertEqual(response["Cache-Control"], "no-store, no-cache, must-revalidate, private")
         self.assertEqual(response["Pragma"], "no-cache")
 
+    @override_settings(SYSTEM_GATE_ENABLED=False)
     def test_post_authorize_public_client_missing_or_plain_pkce_rejected(self) -> None:
         consent_client = OIDCClient.objects.create(
             name="Consent Public Client",
@@ -1066,5 +1067,137 @@ class SEC003JCSParityTests(TestCase):
         )
         self.assertEqual(mobile_resp.status_code, 200)
         self.assertTrue(mobile_resp.json().get("solved"))
+
+
+class AuthorizePostGateParityTests(TestCase):
+    def setUp(self) -> None:
+        self.client = Client()
+        code_type, _ = ResponseType.objects.get_or_create(value="code")
+        self.oidc_client = OIDCClient.objects.create(
+            name="Post Parity Public Client",
+            client_type="public",
+            client_id="post-parity-public-client",
+            jwt_alg="RS256",
+            _redirect_uris="https://satellite.iyou.me/callback/\n",
+            _scope="openid profile",
+            require_consent=True,
+            reuse_consent=False,
+        )
+        self.oidc_client.response_types.add(code_type)
+
+    def _base_post_data(self, **overrides: Any) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "client_id": self.oidc_client.client_id,
+            "response_type": "code",
+            "redirect_uri": "https://satellite.iyou.me/callback/",
+            "scope": "openid profile",
+            "state": "post-parity-state",
+            "code_challenge": "E9Melhoa2OwvFrGMTJguCH5rtx64KA1iLyEUXVS7tkU",
+            "code_challenge_method": "S256",
+            "allow": "Accept",
+        }
+        data.update(overrides)
+        return data
+
+    def test_unauthenticated_post_redirects_to_login(self) -> None:
+        resp = self.client.post("/openid/authorize/", data=self._base_post_data())
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(resp["Location"].startswith(reverse("auth_bridge:login")))
+
+    def test_unauthenticated_post_prompt_none_redirects_login_required(self) -> None:
+        resp = self.client.post("/openid/authorize/", data=self._base_post_data(prompt="none"))
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(resp["Location"].startswith("https://satellite.iyou.me/callback/"))
+        self.assertIn("error=login_required", resp["Location"])
+        self.assertIn("state=post-parity-state", resp["Location"])
+
+    def test_post_prompt_none_conflict_redirects_invalid_request(self) -> None:
+        resp = self.client.post("/openid/authorize/", data=self._base_post_data(prompt="none login"))
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("error=invalid_request", resp["Location"])
+
+    @override_settings(SYSTEM_GATE_ENABLED=False)
+    def test_post_prompt_login_forces_logout_and_redirects_to_login(self) -> None:
+        user = User.objects.create(
+            custodial_did="did:key:zPostPromptLoginUser",
+            is_sovereign=True,
+            account_tier="sovereign",
+            show_legal_disclaimer=False,
+        )
+        self.client.force_login(user)
+        resp = self.client.post("/openid/authorize/", data=self._base_post_data(prompt="login"))
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(resp["Location"].startswith(reverse("auth_bridge:login")))
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+    @override_settings(SYSTEM_GATE_ENABLED=False)
+    def test_post_blocks_sovereign_email_otp_and_legacy_password_sessions(self) -> None:
+        sovereign_user = User.objects.create(
+            custodial_did="did:key:zPostSovereignOtpBlocked",
+            is_sovereign=True,
+            account_tier="sovereign",
+            show_legal_disclaimer=False,
+        )
+        self.client.force_login(sovereign_user)
+        session = self.client.session
+        session["auth_method"] = "otp:email"
+        session.save()
+        resp_otp = self.client.post("/openid/authorize/", data=self._base_post_data())
+        self.assertEqual(resp_otp.status_code, 403)
+        self.assertEqual(resp_otp.json()["error"], "access_denied")
+
+        managed_user = User.objects.create(
+            custodial_did="did:web:iyou.me:user:post-password-blocked",
+            email="post_pwd@iyou.me",
+            is_sovereign=False,
+            account_tier="managed_free",
+            show_legal_disclaimer=False,
+            age_bracket="ADULT",
+        )
+        self.client.force_login(managed_user)
+        session = self.client.session
+        session["auth_method"] = "password"
+        session.save()
+        resp_pwd = self.client.post("/openid/authorize/", data=self._base_post_data())
+        self.assertEqual(resp_pwd.status_code, 403)
+        self.assertEqual(resp_pwd.json()["error"], "access_denied")
+
+    @override_settings(SYSTEM_GATE_ENABLED=True, BETA_ACCESS_ALLOWLIST=[])
+    def test_post_enforces_airlock_gate(self) -> None:
+        gated_user = User.objects.create(
+            custodial_did="did:key:zPostAirlockBlockedUser",
+            is_sovereign=True,
+            account_tier="sovereign",
+            show_legal_disclaimer=False,
+        )
+        self.client.force_login(gated_user)
+        resp = self.client.post("/openid/authorize/", data=self._base_post_data())
+        self.assertEqual(resp.status_code, 403)
+
+    @override_settings(SYSTEM_GATE_ENABLED=False)
+    def test_post_enforces_gdpr_legal_disclaimer_and_age_gate(self) -> None:
+        disclaimer_user = User.objects.create(
+            custodial_did="did:key:zPostDisclaimerBlocked",
+            is_sovereign=True,
+            account_tier="sovereign",
+            show_legal_disclaimer=True,
+        )
+        self.client.force_login(disclaimer_user)
+        resp_disclaimer = self.client.post("/openid/authorize/", data=self._base_post_data())
+        self.assertEqual(resp_disclaimer.status_code, 302)
+        self.assertTrue(resp_disclaimer["Location"].startswith(reverse("auth_bridge:legal_disclaimer")))
+
+        age_user = User.objects.create(
+            custodial_did="did:web:iyou.me:user:post-age-blocked",
+            email="post_age@iyou.me",
+            is_sovereign=False,
+            account_tier="managed_free",
+            show_legal_disclaimer=False,
+            age_bracket=None,
+        )
+        self.client.force_login(age_user)
+        resp_age = self.client.post("/openid/authorize/", data=self._base_post_data())
+        self.assertEqual(resp_age.status_code, 302)
+        self.assertTrue(resp_age["Location"].startswith(reverse("auth_bridge:age_gate")))
 
 

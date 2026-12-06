@@ -15,6 +15,7 @@
 
 import json
 from datetime import timedelta
+from unittest.mock import patch
 from django.contrib.sessions.backends.db import SessionStore
 from django.contrib.sessions.models import Session
 from django.test import Client, TestCase
@@ -27,6 +28,7 @@ from auth_bridge.models import (
     IssuedCredential,
     LinkedEmail,
     PasskeyCredential,
+    SovereignInfrastructureLease,
     User,
 )
 from auth_bridge.resilient_cache import cache
@@ -101,6 +103,28 @@ class AccountPurgeViewTests(TestCase):
             email="absorbed_child@iyou.me",
             custodial_did="did:web:iyou.me:user:absorbed-child",
             merged_into=self.user,
+            is_active=True,
+        )
+
+        absorbed_inactive = User.objects.create_user(
+            email="absorbed_inactive@iyou.me",
+            custodial_did="did:web:iyou.me:user:absorbed-inactive",
+            merged_into=self.user,
+            is_active=False,
+        )
+        absorbed_inactive_id = str(absorbed_inactive.id)
+        cache.set(f"user_auth_method:{absorbed_inactive_id}", "otp:email", timeout=86400)
+        cred_absorbed = IssuedCredential.objects.create(
+            subject_did=absorbed_inactive.custodial_did,
+            issuer_did="did:web:iyou.me",
+            bracket="ADULT",
+            raw_vc={},
+        )
+
+        lease = SovereignInfrastructureLease.objects.create(
+            user=self.user,
+            is_active=True,
+            expires_at=timezone.now() + timedelta(days=30),
         )
 
         linked_email = LinkedEmail.objects.create(
@@ -152,18 +176,20 @@ class AccountPurgeViewTests(TestCase):
             access_token="gdpr-access-token-123",
         )
 
-        with self.assertLogs("auth_bridge.views_account", level="INFO") as captured:
-            resp = client.post(
-                PURGE_URL,
-                data=json.dumps({"confirm": "PURGE"}),
-                content_type="application/json",
-                HTTP_X_CSRFTOKEN=csrf_token,
-            )
+        with patch("auth_bridge.views_account.delete_identity_key") as mock_delete_key:
+            with self.assertLogs("auth_bridge.views_account", level="INFO") as captured:
+                resp = client.post(
+                    PURGE_URL,
+                    data=json.dumps({"confirm": "PURGE"}),
+                    content_type="application/json",
+                    HTTP_X_CSRFTOKEN=csrf_token,
+                )
 
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), {"success": True, "redirect_url": "/"})
 
         self.assertFalse(User.objects.filter(id=self.user_id).exists())
+        self.assertFalse(User.objects.filter(id=absorbed_inactive_id).exists())
 
         child_user.refresh_from_db()
         self.assertIsNone(child_user.merged_into)
@@ -172,15 +198,23 @@ class AccountPurgeViewTests(TestCase):
         self.assertFalse(LinkedEmail.objects.filter(id=linked_email.id).exists())
         self.assertFalse(FederatedIdentity.objects.filter(id=federated_id.id).exists())
         self.assertFalse(PasskeyCredential.objects.filter(id=passkey.id).exists())
+        self.assertFalse(SovereignInfrastructureLease.objects.filter(id=lease.id).exists())
         self.assertFalse(IssuedCredential.objects.filter(id=cred_subject.id).exists())
         self.assertFalse(IssuedCredential.objects.filter(id=cred_issuer.id).exists())
+        self.assertFalse(IssuedCredential.objects.filter(id=cred_absorbed.id).exists())
         self.assertFalse(Token.objects.filter(id=oidc_token.id).exists())
         self.assertFalse(Session.objects.filter(session_key=sess_key).exists())
 
+        shredded_dids = [call.args[0] for call in mock_delete_key.call_args_list]
+        self.assertIn(self.user.custodial_did, shredded_dids)
+        self.assertIn(absorbed_inactive.custodial_did, shredded_dids)
+
         self.assertIsNone(cache.get(f"user_auth_method:{self.user_id}"))
+        self.assertIsNone(cache.get(f"user_auth_method:{absorbed_inactive_id}"))
 
         self.assertEqual(resp.cookies["idp_csrftoken"].value, "")
         self.assertEqual(resp.cookies["iyou_sso_hint"].value, "")
+        self.assertEqual(resp.cookies["iyou_sso_opt_out"].value, "")
 
         log_output = "\n".join(captured.output)
         expected_log = f"GDPR Art.17 erasure completed user_id={self.user_id}"

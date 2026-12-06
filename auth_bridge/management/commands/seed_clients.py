@@ -287,15 +287,34 @@ SATELLITES = [
         ],
     },
     {
+        "client_id": "iyou-meet-satellite-client",
+        "name": "iyou_meet (Video & Rendezvous)",
+        "redirects": [
+            "https://meet.iyou.me/oidc/callback/",
+            "http://127.0.0.1:8018/oidc/callback/",
+            "http://localhost:8018/oidc/callback/",
+            LOCAL_DEV_FALLBACK,
+        ],
+        "post_logout_redirects": [
+            "https://meet.iyou.me/",
+            "http://127.0.0.1:8018/",
+            "http://localhost:8018/",
+        ],
+    },
+    {
         "client_id": "iyou-link-satellite-client",
         "name": "iyou_link",
         "redirects": [
             "https://link.iyou.me/oidc/callback/",
+            "http://127.0.0.1:8032/oidc/callback/",
+            "http://localhost:8032/oidc/callback/",
             "http://127.0.0.1:8005/oidc/callback/",
             LOCAL_DEV_FALLBACK,
         ],
         "post_logout_redirects": [
             "https://link.iyou.me/",
+            "http://127.0.0.1:8032/",
+            "http://localhost:8032/",
             "http://127.0.0.1:8005/",
         ],
     },
@@ -348,7 +367,7 @@ SATELLITES = [
 
 
 class Command(BaseCommand):
-    help = "Provisions fleet-wide OIDC public clients for the 24-satellite ecosystem mesh."
+    help = "Provisions fleet-wide OIDC public clients for the 25-satellite ecosystem mesh."
 
     def handle(self, *args, **options):
         code_response_type, _ = ResponseType.objects.get_or_create(
