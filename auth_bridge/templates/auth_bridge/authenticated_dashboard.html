@@ -58,8 +58,9 @@
                         </span>
                         {% endif %}
                     </div>
-                    <p class="text-xs font-mono text-gray-500 mt-1 break-all flex items-center gap-1.5" title="{{ custodial_did }}">
-                        <span class="text-gray-400">DID:</span> {{ custodial_did }}
+                    <p class="text-xs font-mono text-gray-500 mt-1 flex items-start gap-1.5" title="{{ custodial_did }}">
+                        <span class="text-gray-400 shrink-0 whitespace-nowrap">DID:</span>
+                        <span class="min-w-0 break-all">{{ custodial_did }}</span>
                     </p>
                 </div>
             </div>
