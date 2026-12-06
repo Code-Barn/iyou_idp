@@ -105,7 +105,13 @@ class EmailLockerUITest(TestCase):
         self.assertIn("corp_work@enterprise.com", content)
         self.assertIn("pseudonym_alias@privacy.org", content)
         self.assertIn("Claim &amp; Lock Additional Email", content)
-        self.assertIn("+ Register Device Passkey", content)
+        self.assertIn("Register Device Passkey", content)
+        self.assertNotIn("+ Register Device Passkey", content)
+        self.assertIn(
+            'id="register-passkey-btn"\n'
+            '                        class="shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-semibold transition-colors border border-indigo-200 shadow-sm self-start sm:self-auto"',
+            content,
+        )
         self.assertIn("Export W3C Credential", content)
         self.assertIn('id="email-consolidation-guidance"', content)
         self.assertIn("Have an earlier email or OAuth account?", content)
