@@ -34,10 +34,12 @@ from django.conf import settings as django_settings
 from django.core.mail import send_mail
 import secrets
 
+from typing import Any
 from .models import User
 from .oidc import custom_userinfo_claims as custom_userinfo_claims
 from .backend import evaluate_sovereign_admin_posture
 from .invite_tokens import InviteTokenError, parse_token_input, verify_invite_token
+from .jcs import canonicalize_jcs_bytes, canonicalize_signed_document
 from .middleware import apply_sec008_headers
 from .resilient_cache import cache
 from apps.core.dids import generate_custodial_did
@@ -51,7 +53,7 @@ import base58
 import os
 import logging
 from base64 import urlsafe_b64encode
-from oidc_provider.models import Client, UserConsent
+from oidc_provider.models import Client, Code, UserConsent
 from oidc_provider.lib.utils.token import create_code
 from oidc_provider.views import AuthorizeView, strip_prompt_login
 from oidc_provider.lib.endpoints.authorize import AuthorizeEndpoint
@@ -60,6 +62,96 @@ from oidc_provider.lib.utils.common import redirect as oidc_redirect
 from oidc_provider.compat import get_attr_or_callable
 
 logger = logging.getLogger(__name__)
+
+PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
+
+
+def _is_emergency_bypass_enabled() -> bool:
+    return (
+        getattr(django_settings, "DEBUG", False) is True
+        and getattr(django_settings, "IDP_ALLOW_EMERGENCY_BYPASS", False) is True
+    )
+
+
+def _build_vp_verification_candidates(vp_json: dict[str, Any], holder_did: str) -> list[bytes]:
+    exact_payload = {k: v for k, v in vp_json.items() if k != "proof"}
+    payload_with_issuer = dict(exact_payload)
+    if "issuer" not in payload_with_issuer and holder_did:
+        payload_with_issuer["issuer"] = holder_did
+
+    legacy_payload = {
+        "@context": vp_json.get("@context", []),
+        "type": vp_json.get("type", []),
+        "holder": vp_json.get("holder", ""),
+        "challenge": vp_json.get("challenge", ""),
+        "verifiableCredential": vp_json.get("verifiableCredential", []),
+        "issuer": vp_json.get("issuer", holder_did),
+    }
+
+    candidates = [canonicalize_jcs_bytes(exact_payload)]
+    if payload_with_issuer != exact_payload:
+        candidates.append(canonicalize_jcs_bytes(payload_with_issuer))
+    candidates.append(canonicalize_jcs_bytes(legacy_payload))
+    candidates.append(json.dumps(legacy_payload, separators=(",", ":")).encode("utf-8"))
+    candidates.append(json.dumps(payload_with_issuer, separators=(",", ":")).encode("utf-8"))
+    return list(dict.fromkeys(candidates))
+
+
+def _apply_token_cache_headers(response: HttpResponse) -> HttpResponse:
+    response["Cache-Control"] = "no-store"
+    response["Pragma"] = "no-cache"
+    return response
+
+
+def _token_json_response(
+    payload: dict[str, Any],
+    status: int = 400,
+    reason: str | None = None,
+) -> JsonResponse:
+    response = JsonResponse(payload, status=status, reason=reason)
+    return _apply_token_cache_headers(response)
+
+
+def _validate_public_client_pkce(
+    client: Any,
+    params: Any,
+    request: HttpRequest,
+) -> HttpResponse | None:
+    if getattr(client, "client_type", "") != "public":
+        return None
+
+    source = request.POST if request.method == "POST" else request.GET
+    code_challenge = (
+        params.get("code_challenge")
+        if isinstance(params, dict)
+        else getattr(params, "code_challenge", None)
+    ) or source.get("code_challenge")
+    code_challenge_method = (
+        params.get("code_challenge_method")
+        if isinstance(params, dict)
+        else getattr(params, "code_challenge_method", None)
+    ) or source.get("code_challenge_method")
+
+    if not code_challenge or code_challenge_method != "S256":
+        redirect_uri = (
+            params.get("redirect_uri")
+            if isinstance(params, dict)
+            else getattr(params, "redirect_uri", "")
+        ) or source.get("redirect_uri", "")
+        state = (
+            params.get("state", "")
+            if isinstance(params, dict)
+            else getattr(params, "state", "")
+        ) or source.get("state", "")
+        err_params: dict[str, str] = {
+            "error": "invalid_request",
+            "error_description": "Public clients must use PKCE with code_challenge_method=S256.",
+        }
+        if state:
+            err_params["state"] = state
+        delim = "&" if "?" in redirect_uri else "?"
+        return oidc_redirect(f"{redirect_uri}{delim}{urlencode(err_params)}")
+    return None
 
 # Where to send the user after authentication when no explicit next_url is given.
 def _get_default_wun_landing_url() -> str:
@@ -424,19 +516,14 @@ def verify_signature(request):
             if not proof_challenge and not vp_challenge:
                 return JsonResponse({"error": "Challenge nonce missing in VP"}, status=401)
 
-            # Root Authentication Flow: no inner credential → master key proof
             if not vp_json.get("verifiableCredential"):
                 holder_did = vp_json.get("holder", "").strip()
                 if not holder_did:
                     return JsonResponse({"error": "No DID found in verifiable presentation"}, status=400)
-                challenge_str = vp_json.get("challenge", "")
                 proof_block = vp_json.get("proof", {})
                 raw_sig_str = proof_block.get("proofValue") or proof_block.get("signatureValue", "")
                 direct_valid = False
 
-                # -- Primary: Python Ed25519 verification against canonical VP payload --
-                # Supports RFC 8785 JSON Canonicalization Scheme (JCS, sort_keys=True)
-                # matching did_rust / iyou_home, with fallback to legacy insertion order.
                 pub_key = _pubkey_from_did(holder_did)
                 if pub_key and raw_sig_str:
                     try:
@@ -444,35 +531,12 @@ def verify_signature(request):
                         if sig_bytes is None:
                             raise ValueError(f"Unable to decode 64-byte Ed25519 signature from: {raw_sig_str}")
 
-                        payload_dict = {k: v for k, v in vp_json.items() if k != "proof"}
-                        if "issuer" not in payload_dict and holder_did:
-                            payload_dict["issuer"] = holder_did
-
-                        legacy_payload = {
-                            "@context": vp_json.get("@context", []),
-                            "type": vp_json.get("type", []),
-                            "holder": vp_json.get("holder", ""),
-                            "challenge": vp_json.get("challenge", ""),
-                            "verifiableCredential": vp_json.get("verifiableCredential", []),
-                            "issuer": vp_json.get("issuer", holder_did),
-                        }
-
-                        # Candidates in order of precedence:
-                        # 1. RFC 8785 JCS canonical representation (keys sorted lexicographically) - standard for did_rust & iyou_home
-                        # 2. RFC 8785 JCS canonical representation on explicit legacy keys
-                        # 3. Legacy insertion order serialization (for backwards-compatibility with legacy test harnesses)
-                        # 4. Incoming dictionary insertion order
-                        candidate_payloads = [
-                            json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-                            json.dumps(legacy_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-                            json.dumps(legacy_payload, separators=(",", ":")).encode("utf-8"),
-                            json.dumps(payload_dict, separators=(",", ":")).encode("utf-8"),
-                        ]
+                        candidate_payloads = _build_vp_verification_candidates(vp_json, holder_did)
 
                         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
                         public_key = Ed25519PublicKey.from_public_bytes(pub_key)
 
-                        for cand_bytes in dict.fromkeys(candidate_payloads):
+                        for cand_bytes in candidate_payloads:
                             try:
                                 public_key.verify(sig_bytes, cand_bytes)
                                 print("Ed25519 VP payload signature MATCH - LOGIN GRANTED", flush=True)
@@ -485,49 +549,18 @@ def verify_signature(request):
                             raise ValueError("Invalid Ed25519 signature against all candidate serializations")
                     except Exception as e:
                         print(f"Ed25519 primary verification FAILED: {e}", flush=True)
-                        # Diagnostic: try other formats to help debug future payload changes
-                        try:
-                            candidates = [
-                                ("raw_challenge", challenge_str.encode("utf-8")),
-                                ("sha256(challenge)", hashlib.sha256(challenge_str.encode("utf-8")).digest()),
-                                ("sha512(challenge)", hashlib.sha512(challenge_str.encode("utf-8")).digest()),
-                            ]
-                            for label, pb in candidates:
-                                try:
-                                    public_key.verify(sig_bytes, pb)
-                                    print(f"DIAGNOSTIC: {label} unexpectedly MATCHED", flush=True)
-                                    direct_valid = True
-                                    break
-                                except Exception:
-                                    pass
-                        except Exception:
-                            pass
 
-                # -- Secondary: Rust crypto bridge (works for VPs with embedded VCs) --
                 if not direct_valid and verify_vp is not None and vp_json.get("verifiableCredential") is not None:
-                    exact_vp = {}
-                    exact_vp["@context"] = vp_json.get("@context")
-                    exact_vp["type"] = vp_json.get("type")
-                    exact_vp["holder"] = vp_json.get("holder")
-                    exact_vp["challenge"] = vp_json.get("challenge")
-                    exact_vp["verifiableCredential"] = vp_json.get("verifiableCredential", [])
-                    if "issuer" in vp_json:
-                        exact_vp["issuer"] = vp_json["issuer"]
-                    exact_vp["proof"] = vp_json.get("proof")
-                    result_json = verify_vp(json.dumps(exact_vp, separators=(",", ":")))
+                    result_json = verify_vp(canonicalize_signed_document(vp_json))
                     result = json.loads(result_json)
                     if result.get("valid", False):
                         print("Rust verify_vp MATCH", flush=True)
                         direct_valid = True
 
-                # -- Emergency bypass (challenge-nonce only, no signature check) --
-                # SEC-001: strictly gated behind settings.DEBUG is True or
-                # settings.ALLOW_EMERGENCY_BYPASS is True.
-                # In production (DEBUG=False), unsigned nonce auth is strictly impossible.
                 if not direct_valid:
                     remote_ip = request.META.get('REMOTE_ADDR', 'unknown')
                     print(f"SECURITY: Bypass attempted from {remote_ip} for DID {holder_did}", flush=True)
-                    if getattr(django_settings, "IDP_ALLOW_EMERGENCY_BYPASS", False) is not True:
+                    if not _is_emergency_bypass_enabled():
                         return JsonResponse(
                             {"error": "Invalid cryptographic signature."},
                             status=401,
@@ -790,19 +823,14 @@ def mobile_verify_signature(request):
             if not proof_challenge and not vp_challenge:
                 return JsonResponse({"error": "Challenge nonce missing in VP"}, status=401)
 
-            # Root Authentication Flow: no inner credential → master key proof
             if not vp_json.get("verifiableCredential"):
                 holder_did = vp_json.get("holder", "").strip()
                 if not holder_did:
                     return JsonResponse({"error": "No DID found in verifiable presentation"}, status=400)
-                challenge_str = vp_json.get("challenge", "")
                 proof_block = vp_json.get("proof", {})
                 raw_sig_str = proof_block.get("proofValue") or proof_block.get("signatureValue", "")
                 direct_valid = False
 
-                # -- Primary: Python Ed25519 verification against canonical VP payload --
-                # Supports RFC 8785 JSON Canonicalization Scheme (JCS, sort_keys=True)
-                # matching did_rust / iyou_home, with fallback to legacy insertion order.
                 pub_key = _pubkey_from_did(holder_did)
                 if pub_key and raw_sig_str:
                     try:
@@ -810,35 +838,12 @@ def mobile_verify_signature(request):
                         if sig_bytes is None:
                             raise ValueError(f"Unable to decode 64-byte Ed25519 signature from: {raw_sig_str}")
 
-                        payload_dict = {k: v for k, v in vp_json.items() if k != "proof"}
-                        if "issuer" not in payload_dict and holder_did:
-                            payload_dict["issuer"] = holder_did
-
-                        legacy_payload = {
-                            "@context": vp_json.get("@context", []),
-                            "type": vp_json.get("type", []),
-                            "holder": vp_json.get("holder", ""),
-                            "challenge": vp_json.get("challenge", ""),
-                            "verifiableCredential": vp_json.get("verifiableCredential", []),
-                            "issuer": vp_json.get("issuer", holder_did),
-                        }
-
-                        # Candidates in order of precedence:
-                        # 1. RFC 8785 JCS canonical representation (keys sorted lexicographically) - standard for did_rust & iyou_home
-                        # 2. RFC 8785 JCS canonical representation on explicit legacy keys
-                        # 3. Legacy insertion order serialization (for backwards-compatibility with legacy test harnesses)
-                        # 4. Incoming dictionary insertion order
-                        candidate_payloads = [
-                            json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-                            json.dumps(legacy_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-                            json.dumps(legacy_payload, separators=(",", ":")).encode("utf-8"),
-                            json.dumps(payload_dict, separators=(",", ":")).encode("utf-8"),
-                        ]
+                        candidate_payloads = _build_vp_verification_candidates(vp_json, holder_did)
 
                         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
                         public_key = Ed25519PublicKey.from_public_bytes(pub_key)
 
-                        for cand_bytes in dict.fromkeys(candidate_payloads):
+                        for cand_bytes in candidate_payloads:
                             try:
                                 public_key.verify(sig_bytes, cand_bytes)
                                 print("Ed25519 VP payload signature MATCH (MOBILE) - VERIFIED", flush=True)
@@ -851,31 +856,18 @@ def mobile_verify_signature(request):
                             raise ValueError("Invalid Ed25519 signature against all candidate serializations")
                     except Exception as e:
                         print(f"Ed25519 primary verification FAILED (MOBILE): {e}", flush=True)
-                        try:
-                            candidates = [
-                                ("raw_challenge", challenge_str.encode("utf-8")),
-                                ("sha256(challenge)", hashlib.sha256(challenge_str.encode("utf-8")).digest()),
-                                ("sha512(challenge)", hashlib.sha512(challenge_str.encode("utf-8")).digest()),
-                            ]
-                            for label, pb in candidates:
-                                try:
-                                    public_key.verify(sig_bytes, pb)
-                                    print(f"DIAGNOSTIC (MOBILE): {label} unexpectedly MATCHED", flush=True)
-                                    direct_valid = True
-                                    break
-                                except Exception:
-                                    pass
-                        except Exception:
-                            pass
 
-                # -- Emergency bypass (challenge-nonce only, no signature check) --
-                # SEC-001: strictly gated behind settings.DEBUG is True or
-                # settings.ALLOW_EMERGENCY_BYPASS is True.
-                # In production (DEBUG=False), unsigned nonce auth is strictly impossible.
+                if not direct_valid and verify_vp is not None and vp_json.get("verifiableCredential") is not None:
+                    result_json = verify_vp(canonicalize_signed_document(vp_json))
+                    result = json.loads(result_json)
+                    if result.get("valid", False):
+                        print("Rust verify_vp MATCH (MOBILE)", flush=True)
+                        direct_valid = True
+
                 if not direct_valid:
                     remote_ip = request.META.get('REMOTE_ADDR', 'unknown')
                     print(f"SECURITY: Mobile bypass attempted from {remote_ip} for DID {holder_did}", flush=True)
-                    if getattr(django_settings, "IDP_ALLOW_EMERGENCY_BYPASS", False) is not True:
+                    if not _is_emergency_bypass_enabled():
                         return JsonResponse(
                             {"error": "Invalid cryptographic signature."},
                             status=401,
@@ -1241,23 +1233,64 @@ class PkceTokenView(View):
     ``invalid_grant`` error is returned.
     """
 
-    def post(self, request, *args, **kwargs):
+    def post(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
+        grant_type = request.POST.get('grant_type', '')
         code = request.POST.get('code', '')
         code_verifier = request.POST.get('code_verifier')
 
-        if code and code_verifier:
-            pkce_key = f"pkce:{code}"
-            pkce_raw = cache.get(pkce_key)
+        if grant_type == 'authorization_code' or code:
+            pkce_key = f"pkce:{code}" if code else ""
+            pkce_raw = cache.get(pkce_key) if pkce_key else None
+            pkce_data = json.loads(pkce_raw) if pkce_raw is not None else None
+            code_obj = Code.objects.select_related("client").filter(code=code).first() if code else None
 
-            if pkce_raw is not None:
-                pkce_data = json.loads(pkce_raw)
-                stored_challenge = pkce_data['code_challenge']
-                method = pkce_data.get('code_challenge_method', 'S256')
+            if code_verifier is not None:
+                if not isinstance(code_verifier, str) or not PKCE_VERIFIER_RE.fullmatch(code_verifier):
+                    if pkce_key:
+                        cache.delete(pkce_key)
+                    if code_obj is not None:
+                        code_obj.delete()
+                    return _token_json_response(
+                        {"error": "invalid_grant", "error_description": "Invalid code_verifier format."},
+                        status=400,
+                    )
 
-                if method != 'S256':
-                    cache.delete(pkce_key)
-                    return JsonResponse(
-                        {'error': 'invalid_request', 'error_description': 'Only S256 code challenge method is supported'},
+            is_public_client = bool(
+                code_obj is not None and getattr(code_obj.client, "client_type", "") == "public"
+            )
+            bound_challenge = (
+                (pkce_data.get("code_challenge") if isinstance(pkce_data, dict) else None)
+                or (code_obj.code_challenge if code_obj is not None else None)
+            )
+            bound_method = (
+                (pkce_data.get("code_challenge_method") if isinstance(pkce_data, dict) else None)
+                or (code_obj.code_challenge_method if code_obj is not None else None)
+            )
+
+            if is_public_client or bound_challenge:
+                if not bound_challenge or bound_method != "S256":
+                    if pkce_key:
+                        cache.delete(pkce_key)
+                    if code_obj is not None:
+                        code_obj.delete()
+                    return _token_json_response(
+                        {
+                            "error": "invalid_grant",
+                            "error_description": "PKCE with code_challenge_method=S256 is required.",
+                        },
+                        status=400,
+                    )
+
+                if not code_verifier:
+                    if pkce_key:
+                        cache.delete(pkce_key)
+                    if code_obj is not None:
+                        code_obj.delete()
+                    return _token_json_response(
+                        {
+                            "error": "invalid_grant",
+                            "error_description": "Missing required code_verifier.",
+                        },
                         status=400,
                     )
 
@@ -1269,45 +1302,50 @@ class PkceTokenView(View):
                     .replace('=', '')
                 )
 
-                if not hmac.compare_digest(computed_challenge, stored_challenge):
-                    cache.delete(pkce_key)
+                if not hmac.compare_digest(computed_challenge, bound_challenge):
+                    if pkce_key:
+                        cache.delete(pkce_key)
+                    if code_obj is not None:
+                        code_obj.delete()
                     logger.warning(
                         "PKCE VERIFICATION FAILED: code=%s computed=%s expected=%s",
-                        code[:8], computed_challenge[:8], stored_challenge[:8],
+                        code[:8], computed_challenge[:8], bound_challenge[:8],
                     )
-                    return JsonResponse(
+                    return _token_json_response(
                         {'error': 'invalid_grant', 'error_description': 'Code verifier mismatch'},
                         status=400,
                     )
 
-                cache.delete(pkce_key)
+                if pkce_key:
+                    cache.delete(pkce_key)
 
         from oidc_provider.views import TokenView as LibraryTokenView
         try:
-            return LibraryTokenView.as_view()(request, *args, **kwargs)
+            response = LibraryTokenView.as_view()(request, *args, **kwargs)
+            return _apply_token_cache_headers(response)
         except Exception as exc:
             from auth_bridge.credentials import CredentialValidationError
             from oidc_provider.lib.errors import TokenError, UserAuthError
 
             if isinstance(exc, UserAuthError):
-                return JsonResponse(
+                return _token_json_response(
                     {"error": exc.error, "error_description": exc.description},
                     status=403,
                     reason=exc.error,
                 )
             if isinstance(exc, TokenError):
-                return JsonResponse(
+                return _token_json_response(
                     {"error": exc.error, "error_description": exc.description},
                     status=400,
                 )
             if isinstance(exc, CredentialValidationError):
                 if "revok" in str(exc).lower():
-                    return JsonResponse(
+                    return _token_json_response(
                         {"error": "DependentSessionRevoked", "error_description": str(exc)},
                         status=403,
                         reason="DependentSessionRevoked",
                     )
-                return JsonResponse(
+                return _token_json_response(
                     {"error": "invalid_grant", "error_description": str(exc)},
                     status=400,
                 )
@@ -1753,29 +1791,9 @@ class SovereignAuthorizeView(AuthorizeView):
             uri = error.create_uri(authorize.params["redirect_uri"], authorize.params["state"])
             return oidc_redirect(uri)
 
-        if getattr(authorize.client, "client_type", "") == "public":
-            code_challenge = (
-                authorize.params.get("code_challenge")
-                if isinstance(authorize.params, dict)
-                else getattr(authorize.params, "code_challenge", None)
-            ) or request.GET.get("code_challenge")
-            code_challenge_method = (
-                authorize.params.get("code_challenge_method")
-                if isinstance(authorize.params, dict)
-                else getattr(authorize.params, "code_challenge_method", None)
-            ) or request.GET.get("code_challenge_method")
-
-            if not code_challenge or code_challenge_method != "S256":
-                redirect_uri = authorize.params["redirect_uri"]
-                state = authorize.params.get("state", "")
-                err_params = {
-                    "error": "invalid_request",
-                    "error_description": "Public clients must use PKCE with code_challenge_method=S256.",
-                }
-                if state:
-                    err_params["state"] = state
-                delim = "&" if "?" in redirect_uri else "?"
-                return oidc_redirect(f"{redirect_uri}{delim}{urlencode(err_params)}")
+        pkce_error_response = _validate_public_client_pkce(authorize.client, authorize.params, request)
+        if pkce_error_response is not None:
+            return pkce_error_response
 
         prompt_param = authorize.params.get("prompt", "") if isinstance(authorize.params, dict) else getattr(authorize.params, "prompt", "")
         has_consent_prompt = "consent" in prompt_param if isinstance(prompt_param, (list, tuple, str)) else False
@@ -1788,6 +1806,22 @@ class SovereignAuthorizeView(AuthorizeView):
             return oidc_redirect(authorize.create_response_uri())
 
         return super().get(request, *args, **kwargs)
+
+    def post(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
+        authorize = self.authorize_endpoint_class(request)
+        try:
+            authorize.validate_params()
+        except (ClientIdError, RedirectUriError):
+            return super().post(request, *args, **kwargs)
+        except AuthorizeError as error:
+            uri = error.create_uri(authorize.params["redirect_uri"], authorize.params["state"])
+            return oidc_redirect(uri)
+
+        pkce_error_response = _validate_public_client_pkce(authorize.client, authorize.params, request)
+        if pkce_error_response is not None:
+            return pkce_error_response
+
+        return super().post(request, *args, **kwargs)
 
 
 class BetaGateView(View):

@@ -598,11 +598,11 @@ class EmergencyBypassLockdownTest(TestCase):
         self.assertEqual(body["error"], "Invalid cryptographic signature.")
 
     def test_bypass_succeeds_only_when_explicitly_enabled(self):
-        """Bypass path activates solely under mocked IDP_ALLOW_EMERGENCY_BYPASS=True."""
+        """Bypass path activates solely under mocked DEBUG=True and IDP_ALLOW_EMERGENCY_BYPASS=True."""
         resp = self.client.post(reverse("auth_bridge:challenge"), content_type="application/json")
         challenge = resp.json()["challenge"]
 
-        with self.settings(IDP_ALLOW_EMERGENCY_BYPASS=True, SYSTEM_GATE_ENABLED=False):
+        with self.settings(DEBUG=True, IDP_ALLOW_EMERGENCY_BYPASS=True, SYSTEM_GATE_ENABLED=False):
             with self.assertLogs("auth_bridge.views", level="CRITICAL") as captured:
                 resp = self._submit_tampered_vp(challenge)
 
@@ -615,6 +615,17 @@ class EmergencyBypassLockdownTest(TestCase):
         self.assertEqual(len(audit_entries), 1)
         self.assertIn(self.did, audit_entries[0])
         self.assertIn(challenge, audit_entries[0])
+
+    def test_bypass_blocked_when_debug_false_even_if_flag_true(self):
+        """SEC-001: IDP_ALLOW_EMERGENCY_BYPASS=True cannot bypass when DEBUG=False."""
+        resp = self.client.post(reverse("auth_bridge:challenge"), content_type="application/json")
+        challenge = resp.json()["challenge"]
+
+        with self.settings(DEBUG=False, IDP_ALLOW_EMERGENCY_BYPASS=True, SYSTEM_GATE_ENABLED=False):
+            resp = self._submit_tampered_vp(challenge)
+
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()["error"], "Invalid cryptographic signature.")
 
     def test_mobile_invalid_signature_rejected_401_when_bypass_disabled(self):
         """Mobile endpoint shares the lockdown: invalid signature → 401."""

@@ -191,7 +191,7 @@ class AuthorizeHeaderHardeningMiddleware:
     def __call__(self, request: HttpRequest) -> HttpResponse:
         response = self.get_response(request)
         path = request.path_info
-        if path.rstrip("/") in ("/openid/authorize", "/auth/login"):
+        if path.rstrip("/") in ("", "/openid/authorize", "/auth/login"):
             apply_sec008_headers(response)
         return response
 

@@ -48,6 +48,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from .jcs import canonicalize_jcs_bytes
 from .models import User
 from .resilient_cache import cache
 from .vault_client import delete_identity_key, read_identity_key
@@ -145,9 +146,10 @@ def verify_did_key_vp(vp: Any, challenge: str) -> str | None:
     if public_bytes is None or signature_bytes is None:
         return None
 
-    payload_dict = {key: value for key, value in vp.items() if key != "proof"}
-    if "issuer" not in payload_dict:
-        payload_dict["issuer"] = holder_did
+    exact_payload = {key: value for key, value in vp.items() if key != "proof"}
+    payload_with_issuer = dict(exact_payload)
+    if "issuer" not in payload_with_issuer:
+        payload_with_issuer["issuer"] = holder_did
     legacy_payload = {
         "@context": vp.get("@context", []),
         "type": vp.get("type", []),
@@ -156,12 +158,14 @@ def verify_did_key_vp(vp: Any, challenge: str) -> str | None:
         "verifiableCredential": vp.get("verifiableCredential", []),
         "issuer": vp.get("issuer", holder_did),
     }
-    candidates = [
-        json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-        json.dumps(legacy_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+    candidates = [canonicalize_jcs_bytes(exact_payload)]
+    if payload_with_issuer != exact_payload:
+        candidates.append(canonicalize_jcs_bytes(payload_with_issuer))
+    candidates.extend([
+        canonicalize_jcs_bytes(legacy_payload),
         json.dumps(legacy_payload, separators=(",", ":")).encode("utf-8"),
-        json.dumps(payload_dict, separators=(",", ":")).encode("utf-8"),
-    ]
+        json.dumps(payload_with_issuer, separators=(",", ":")).encode("utf-8"),
+    ])
     public_key = Ed25519PublicKey.from_public_bytes(public_bytes)
     for candidate in dict.fromkeys(candidates):
         try:

@@ -432,6 +432,91 @@ class CanonicalJcsSignatureVerificationTest(TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertTrue(resp.json().get("success"))
 
+    def test_raw_challenge_signature_rejected_on_desktop_and_mobile(self):
+        import hashlib
+
+        priv = ed25519.Ed25519PrivateKey.generate()
+        pub_bytes = priv.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+        holder_did = f"did:key:z{base58.b58encode(bytes([0xED, 0x01]) + pub_bytes).decode('ascii')}"
+
+        for label, payload_fn in (
+            ("raw", lambda c: c.encode("utf-8")),
+            ("sha256", lambda c: hashlib.sha256(c.encode("utf-8")).digest()),
+        ):
+            desktop_challenge = f"raw-challenge-desktop-{label}"
+            views_cache.set(
+                desktop_challenge,
+                json.dumps({"challenge": desktop_challenge, "status": "pending", "did": None}),
+                timeout=300,
+            )
+            sig_hex = priv.sign(payload_fn(desktop_challenge)).hex()
+            vp = {
+                "@context": ["https://www.w3.org/2018/credentials/v1"],
+                "type": ["VerifiablePresentation"],
+                "holder": holder_did,
+                "challenge": desktop_challenge,
+                "verifiableCredential": [],
+                "issuer": holder_did,
+                "proof": {
+                    "type": "Ed25519Signature2020",
+                    "challenge": desktop_challenge,
+                    "proofValue": sig_hex,
+                },
+            }
+
+            desktop_resp = self.client.post(
+                reverse("auth_bridge:verify_signature"),
+                data=json.dumps({"verifiable_presentation": vp, "challenge": desktop_challenge}),
+                content_type="application/json",
+            )
+            self.assertEqual(desktop_resp.status_code, 401)
+            self.assertEqual(desktop_resp.json().get("error"), "Invalid cryptographic signature.")
+
+            mobile_challenge = f"raw-challenge-mobile-{label}"
+            views_cache.set(
+                mobile_challenge,
+                json.dumps({"challenge": mobile_challenge, "status": "pending", "did": None}),
+                timeout=300,
+            )
+            vp["challenge"] = mobile_challenge
+            vp["proof"]["challenge"] = mobile_challenge
+            vp["proof"]["proofValue"] = priv.sign(payload_fn(mobile_challenge)).hex()
+
+            mobile_resp = self.client.post(
+                reverse("auth_bridge:mobile_verify"),
+                data=json.dumps({"verifiable_presentation": vp, "challenge": mobile_challenge}),
+                content_type="application/json",
+            )
+            self.assertEqual(mobile_resp.status_code, 401)
+            self.assertEqual(mobile_resp.json().get("error"), "Invalid cryptographic signature.")
+
+    def test_bypass_flag_rejected_when_debug_false_and_flagged_by_django_check(self):
+        from django.core import checks
+
+        challenge = "bypass-debug-false-guard"
+        views_cache.set(challenge, json.dumps({"challenge": challenge, "status": "pending"}), timeout=300)
+        vp = dict(self.live_vp, challenge=challenge)
+        vp["proof"] = dict(vp["proof"], proofValue="00" * 64)
+
+        with self.settings(DEBUG=False, IDP_ALLOW_EMERGENCY_BYPASS=True, SYSTEM_GATE_ENABLED=False):
+            resp = self.client.post(
+                reverse("auth_bridge:verify_signature"),
+                data=json.dumps({"verifiable_presentation": vp, "challenge": challenge}),
+                content_type="application/json",
+            )
+            self.assertEqual(resp.status_code, 401)
+            self.assertEqual(resp.json().get("error"), "Invalid cryptographic signature.")
+
+            sec_errors = checks.run_checks(tags=[checks.Tags.security])
+            self.assertIn("auth_bridge.E001", [e.id for e in sec_errors])
+
+        with self.settings(DEBUG=True, IDP_ALLOW_EMERGENCY_BYPASS=True):
+            sec_errors = checks.run_checks(tags=[checks.Tags.security])
+            self.assertNotIn("auth_bridge.E001", [e.id for e in sec_errors])
+
 
 class GlobalLogoutViewTest(TestCase):
     def setUp(self):

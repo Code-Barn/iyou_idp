@@ -13,8 +13,25 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+from typing import Any
+
 from django.apps import AppConfig
+from django.conf import settings
+from django.core import checks
+from django.core.checks import Tags, register
 from django.db.models.signals import post_migrate
+
+
+@register(Tags.security)
+def check_emergency_bypass_guard(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    if getattr(settings, "IDP_ALLOW_EMERGENCY_BYPASS", False) is True and not getattr(settings, "DEBUG", False):
+        return [
+            checks.Error(
+                "IDP_ALLOW_EMERGENCY_BYPASS cannot be enabled when DEBUG=False.",
+                id="auth_bridge.E001",
+            )
+        ]
+    return []
 
 
 def run_seed_clients(sender, **kwargs):

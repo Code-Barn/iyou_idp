@@ -41,6 +41,7 @@ urlpatterns = [
     path('api/v1/identity/', include('auth_bridge.urls_api')),
     # Intercept the token endpoint before the library's catch-all to enforce PKCE
     path('openid/token/', PkceTokenView.as_view(), name='pkce_token'),
+    path('openid/token', PkceTokenView.as_view(), name='pkce_token_noslash'),
     # Intercept the authorize endpoint to bypass consent for trusted clients
     # Both slash variants MUST dispatch to SovereignAuthorizeView so the airlock
     # + legal gates cannot be bypassed via the oidc_provider library's own

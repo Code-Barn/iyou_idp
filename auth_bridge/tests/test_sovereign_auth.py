@@ -758,4 +758,313 @@ class SEC008AuthorizeHardeningTests(TestCase):
         self.assertIn("error=invalid_request", redirect_plain)
         self.assertIn("state=build-plain-state", redirect_plain)
 
+    def test_landing_page_includes_canonical_sec008_headers(self) -> None:
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Referrer-Policy"], "no-referrer")
+        self.assertEqual(response["X-Frame-Options"], "DENY")
+        self.assertIn("frame-ancestors 'none'", response["Content-Security-Policy"])
+        self.assertEqual(response["Cache-Control"], "no-store, no-cache, must-revalidate, private")
+        self.assertEqual(response["Pragma"], "no-cache")
+
+    def test_post_authorize_public_client_missing_or_plain_pkce_rejected(self) -> None:
+        consent_client = OIDCClient.objects.create(
+            name="Consent Public Client",
+            client_type="public",
+            client_id="sec008-consent-public",
+            jwt_alg="RS256",
+            _redirect_uris="https://satellite.iyou.me/callback/\n",
+            _scope="openid profile",
+            require_consent=True,
+            reuse_consent=False,
+        )
+        consent_client.response_types.add(ResponseType.objects.get(value="code"))
+        self.client.force_login(self.user)
+
+        resp_missing = self.client.post(
+            "/openid/authorize/",
+            data={
+                "client_id": consent_client.client_id,
+                "response_type": "code",
+                "redirect_uri": "https://satellite.iyou.me/callback/",
+                "scope": "openid profile",
+                "state": "post-missing-pkce",
+                "allow": "Accept",
+            },
+        )
+        self.assertEqual(resp_missing.status_code, 302)
+        self.assertIn("error=invalid_request", resp_missing["Location"])
+        self.assertIn("state=post-missing-pkce", resp_missing["Location"])
+        self.assertEqual(resp_missing["Referrer-Policy"], "no-referrer")
+
+        resp_plain = self.client.post(
+            "/openid/authorize/",
+            data={
+                "client_id": consent_client.client_id,
+                "response_type": "code",
+                "redirect_uri": "https://satellite.iyou.me/callback/",
+                "scope": "openid profile",
+                "state": "post-plain-pkce",
+                "code_challenge": "a" * 43,
+                "code_challenge_method": "plain",
+                "allow": "Accept",
+            },
+        )
+        self.assertEqual(resp_plain.status_code, 302)
+        self.assertIn("error=invalid_request", resp_plain["Location"])
+        self.assertIn("state=post-plain-pkce", resp_plain["Location"])
+
+    def test_token_noslash_route_enforces_pkce(self) -> None:
+        from oidc_provider.lib.utils.token import create_code
+        from oidc_provider.models import Code
+
+        code_obj = create_code(
+            user=self.user,
+            client=self.public_client,
+            scope=["openid", "profile"],
+            nonce="",
+            is_authentication=True,
+            code_challenge="E9Melhoa2OwvFrGMTJguCH5rtx64KA1iLyEUXVS7tkU",
+            code_challenge_method="S256",
+        )
+        code_obj.save()
+
+        resp = self.client.post(
+            "/openid/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code_obj.code,
+                "redirect_uri": "https://satellite.iyou.me/callback/",
+                "client_id": self.public_client.client_id,
+                "code_verifier": "z" * 43,
+            },
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["error"], "invalid_grant")
+        self.assertEqual(resp["Cache-Control"], "no-store")
+        self.assertEqual(resp["Pragma"], "no-cache")
+        self.assertFalse(Code.objects.filter(pk=code_obj.pk).exists())
+
+    def test_token_rejects_public_client_code_missing_code_challenge(self) -> None:
+        from oidc_provider.lib.utils.token import create_code
+        from oidc_provider.models import Code
+
+        code_obj = create_code(
+            user=self.user,
+            client=self.public_client,
+            scope=["openid", "profile"],
+            nonce="",
+            is_authentication=True,
+            code_challenge="",
+            code_challenge_method="",
+        )
+        code_obj.save()
+
+        resp = self.client.post(
+            "/openid/token/",
+            data={
+                "grant_type": "authorization_code",
+                "code": code_obj.code,
+                "redirect_uri": "https://satellite.iyou.me/callback/",
+                "client_id": self.public_client.client_id,
+            },
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["error"], "invalid_grant")
+        self.assertEqual(resp["Cache-Control"], "no-store")
+        self.assertEqual(resp["Pragma"], "no-cache")
+        self.assertFalse(Code.objects.filter(pk=code_obj.pk).exists())
+
+    def test_token_rejects_public_client_code_with_plain_method(self) -> None:
+        from oidc_provider.lib.utils.token import create_code
+        from oidc_provider.models import Code
+
+        verifier = "p" * 43
+        code_obj = create_code(
+            user=self.user,
+            client=self.public_client,
+            scope=["openid", "profile"],
+            nonce="",
+            is_authentication=True,
+            code_challenge=verifier,
+            code_challenge_method="plain",
+        )
+        code_obj.save()
+
+        resp = self.client.post(
+            "/openid/token/",
+            data={
+                "grant_type": "authorization_code",
+                "code": code_obj.code,
+                "redirect_uri": "https://satellite.iyou.me/callback/",
+                "client_id": self.public_client.client_id,
+                "code_verifier": verifier,
+            },
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["error"], "invalid_grant")
+        self.assertEqual(resp["Cache-Control"], "no-store")
+        self.assertFalse(Code.objects.filter(pk=code_obj.pk).exists())
+
+    def test_token_rejects_omitted_code_verifier_for_public_client(self) -> None:
+        from oidc_provider.lib.utils.token import create_code
+        from oidc_provider.models import Code
+
+        code_obj = create_code(
+            user=self.user,
+            client=self.public_client,
+            scope=["openid", "profile"],
+            nonce="",
+            is_authentication=True,
+            code_challenge="E9Melhoa2OwvFrGMTJguCH5rtx64KA1iLyEUXVS7tkU",
+            code_challenge_method="S256",
+        )
+        code_obj.save()
+
+        resp = self.client.post(
+            "/openid/token/",
+            data={
+                "grant_type": "authorization_code",
+                "code": code_obj.code,
+                "redirect_uri": "https://satellite.iyou.me/callback/",
+                "client_id": self.public_client.client_id,
+            },
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["error"], "invalid_grant")
+        self.assertEqual(resp["Cache-Control"], "no-store")
+        self.assertFalse(Code.objects.filter(pk=code_obj.pk).exists())
+
+    def test_token_rejects_non_ascii_code_verifier_with_400(self) -> None:
+        from oidc_provider.lib.utils.token import create_code
+        from oidc_provider.models import Code
+
+        code_obj = create_code(
+            user=self.user,
+            client=self.public_client,
+            scope=["openid", "profile"],
+            nonce="",
+            is_authentication=True,
+            code_challenge="E9Melhoa2OwvFrGMTJguCH5rtx64KA1iLyEUXVS7tkU",
+            code_challenge_method="S256",
+        )
+        code_obj.save()
+
+        resp = self.client.post(
+            "/openid/token/",
+            data={
+                "grant_type": "authorization_code",
+                "code": code_obj.code,
+                "redirect_uri": "https://satellite.iyou.me/callback/",
+                "client_id": self.public_client.client_id,
+                "code_verifier": "é" * 50,
+            },
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["error"], "invalid_grant")
+        self.assertEqual(resp["Cache-Control"], "no-store")
+        self.assertFalse(Code.objects.filter(pk=code_obj.pk).exists())
+
+
+@override_settings(SYSTEM_GATE_ENABLED=False)
+class SEC003JCSParityTests(TestCase):
+    def test_jcs_formatting_utf8_utf16_sort_and_numbers(self) -> None:
+        from auth_bridge.jcs import canonicalize_jcs
+
+        payload = {
+            "\uE000": "bmp_private_use",
+            "\U00010000": "astral_plane",
+            "name": "José 🚀 — 日本語",
+            "whole": 1.0,
+            "neg_zero": -0.0,
+            "big_fixed": 1e20,
+            "big_exp": 1e21,
+            "small_fixed": 1e-6,
+            "small_exp": 1e-7,
+        }
+        canonical = canonicalize_jcs(payload)
+        self.assertIn('"name":"José 🚀 — 日本語"', canonical)
+        self.assertNotIn("\\u00e9", canonical)
+        self.assertIn('"whole":1', canonical)
+        self.assertIn('"neg_zero":0', canonical)
+        self.assertIn('"big_fixed":100000000000000000000', canonical)
+        self.assertIn('"big_exp":1e+21', canonical)
+        self.assertIn('"small_fixed":0.000001', canonical)
+        self.assertIn('"small_exp":1e-7', canonical)
+        self.assertLess(canonical.index('"\U00010000"'), canonical.index('"\uE000"'))
+
+        with self.assertRaises(ValueError):
+            canonicalize_jcs(float("nan"))
+        with self.assertRaises(ValueError):
+            canonicalize_jcs(float("inf"))
+
+    def test_jcs_vp_without_issuer_and_non_ascii_matches_rust_desktop_and_mobile(self) -> None:
+        from auth_bridge.jcs import canonicalize_jcs_bytes, canonicalize_signed_document
+        from auth_bridge.views import _get_rust_verify_vp
+
+        priv = ed25519.Ed25519PrivateKey.generate()
+        pub_bytes = priv.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+        holder_did = _make_did(pub_bytes)
+        challenge = "jcs-parity-challenge-001"
+
+        vp_body: dict[str, Any] = {
+            "@context": ["https://www.w3.org/2018/credentials/v1"],
+            "type": ["VerifiablePresentation"],
+            "holder": holder_did,
+            "challenge": challenge,
+            "verifiableCredential": [],
+            "displayName": "José 🚀 — 日本語",
+            "version": 1.0,
+            "\uE000": "after_astral",
+            "\U00010000": "before_bmp_pua",
+        }
+        sig_hex = priv.sign(canonicalize_jcs_bytes(vp_body)).hex()
+        vp = dict(
+            vp_body,
+            proof={
+                "type": "Ed25519Signature2020",
+                "verificationMethod": f"{holder_did}#keys-1",
+                "challenge": challenge,
+                "proofValue": sig_hex,
+            },
+        )
+
+        rust_verify_vp, _ = _get_rust_verify_vp()
+        self.assertIsNotNone(rust_verify_vp)
+        rust_res = json.loads(rust_verify_vp(canonicalize_signed_document(vp)))
+        self.assertTrue(rust_res.get("valid"), rust_res)
+
+        client = Client()
+        cache.set(challenge, json.dumps({"status": "pending", "did": None}), timeout=300)
+        desktop_resp = client.post(
+            reverse("auth_bridge:verify_signature"),
+            data=json.dumps({"verifiable_presentation": vp, "challenge": challenge}),
+            content_type="application/json",
+        )
+        self.assertEqual(desktop_resp.status_code, 200)
+        self.assertTrue(desktop_resp.json().get("success"))
+
+        mobile_challenge = "jcs-parity-challenge-mobile-002"
+        vp_body_mobile = dict(vp_body, challenge=mobile_challenge)
+        vp_mobile = dict(
+            vp_body_mobile,
+            proof={
+                "type": "Ed25519Signature2020",
+                "verificationMethod": f"{holder_did}#keys-1",
+                "challenge": mobile_challenge,
+                "proofValue": priv.sign(canonicalize_jcs_bytes(vp_body_mobile)).hex(),
+            },
+        )
+        cache.set(mobile_challenge, json.dumps({"status": "pending", "did": None}), timeout=300)
+        mobile_resp = client.post(
+            reverse("auth_bridge:mobile_verify"),
+            data=json.dumps({"verifiable_presentation": vp_mobile, "challenge": mobile_challenge}),
+            content_type="application/json",
+        )
+        self.assertEqual(mobile_resp.status_code, 200)
+        self.assertTrue(mobile_resp.json().get("solved"))
+
 

@@ -36,6 +36,18 @@ def get_commit_sha(repo_path: Path) -> str:
     return out
 
 
+def get_gitlink_sha(repo_root: Path, rel_path: str) -> str:
+    code, out = _run_git_cmd(["ls-tree", "HEAD", rel_path], repo_root)
+    if code != 0 or not out:
+        sys.stderr.write(f"ERROR: Failed to resolve superproject gitlink for {rel_path}\n")
+        sys.exit(1)
+    parts = out.split()
+    if len(parts) < 3 or parts[1] != "commit":
+        sys.stderr.write(f"ERROR: Unexpected ls-tree output for {rel_path}: {out}\n")
+        sys.exit(1)
+    return parts[2]
+
+
 def is_working_tree_clean(repo_path: Path) -> bool:
     code, out = _run_git_cmd(["status", "--porcelain"], repo_path)
     if code != 0:
@@ -59,7 +71,17 @@ def verify_did_rust_pin() -> int:
         return 1
 
     submodule_sha = get_commit_sha(submodule_path)
-    print(f"SEC-003: iyou_idp crates/did_rust HEAD: {submodule_sha}")
+    gitlink_sha = get_gitlink_sha(repo_root, "crates/did_rust")
+    if gitlink_sha != submodule_sha:
+        sys.stderr.write(
+            "SEC-003 GITLINK DRIFT VIOLATION: Submodule checkout does not match superproject HEAD pin!\n"
+            f"  superproject HEAD gitlink:     {gitlink_sha}\n"
+            f"  crates/did_rust checked out:   {submodule_sha}\n"
+            "Run 'git submodule update --init crates/did_rust' or commit the pin update intentionally.\n"
+        )
+        return 1
+
+    print(f"SEC-003: iyou_idp crates/did_rust HEAD: {submodule_sha} (matches superproject gitlink)")
 
     sibling_home = repo_root.parent / "iyou_home" / "libs" / "did_rust"
     if sibling_home.is_dir() and (sibling_home / ".git").exists():

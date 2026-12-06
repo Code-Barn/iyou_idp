@@ -36,6 +36,8 @@ import base58
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import jwt
 
+from .jcs import canonicalize_jcs_bytes
+
 logger = logging.getLogger(__name__)
 
 # Canonical schema & context URIs
@@ -208,11 +210,11 @@ def _verify_vc_signature_python(vc_obj: dict[str, Any], issuer_did: str) -> bool
             return False
 
         payload = {k: v for k, v in vc_obj.items() if k != "proof"}
-        payload_bytes_jcs = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        payload_bytes_jcs = canonicalize_jcs_bytes(payload)
         payload_bytes_legacy = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
         public_key = Ed25519PublicKey.from_public_bytes(pub_bytes)
-        for cand_bytes in (payload_bytes_jcs, payload_bytes_legacy):
+        for cand_bytes in dict.fromkeys((payload_bytes_jcs, payload_bytes_legacy)):
             try:
                 public_key.verify(sig_bytes, cand_bytes)
                 return True
