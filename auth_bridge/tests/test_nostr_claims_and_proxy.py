@@ -15,6 +15,8 @@
 
 from datetime import timedelta
 import json
+import shutil
+import subprocess
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -375,3 +377,87 @@ class ApexWellKnownNostrJsonProxyTests(TestCase):
             timeout=1.5,
             headers={"Accept": "application/json"},
         )
+
+
+class DesktopHandshakePersonaForwardingTests(TestCase):
+    def setUp(self) -> None:
+        self.client = Client()
+
+    def test_login_template_contains_persona_forwarding_guards(self) -> None:
+        resp = self.client.get(reverse("auth_bridge:login"))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode("utf-8")
+
+        self.assertIn("type: 'get_profile'", html)
+        self.assertIn("data.type === 'profile_sync'", html)
+        self.assertIn("/^[0-9a-f]{64}$/", html)
+        self.assertIn("if (parsed < 1 || parsed > 4) return null;", html)
+        self.assertIn("if (!profileDid || !vpHolder || profileDid !== vpHolder)", html)
+        self.assertIn("payload.nostr_pubkey_hex = nostrPubkeyHex;", html)
+        self.assertIn("payload.derivation_level = derivationLevel;", html)
+        self.assertIn("const verifyPayload = buildVerifyPayload(vpData, personaMeta);", html)
+
+    def test_login_js_persona_helpers_enforce_holder_match_and_block_l0(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node executable not available")
+
+        resp = self.client.get(reverse("auth_bridge:login"))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode("utf-8")
+
+        start_idx = html.index("function normalizeNostrPubkeyHex(value)")
+        end_idx = html.index("function signWithIYouHome()")
+        helpers_src = html[start_idx:end_idx]
+
+        harness = (
+            "let currentChallenge = 'chal-phase4b';\n"
+            "let currentNextUrl = '/dashboard';\n"
+            + helpers_src
+            + "\n"
+            + f"const PUB = '{SAMPLE_NOSTR_PUBKEY}';\n"
+            + "const results = {\n"
+            + "  matched: buildVerifyPayload(\n"
+            + "    { holder: 'did:key:z6MkMatch' },\n"
+            + "    extractPersonaMetadata({ type: 'profile_sync', profile: { did: 'did:key:z6MkMatch', nostr_pubkey_hex: ' ' + PUB.toUpperCase() + ' ', level: 2 } })\n"
+            + "  ),\n"
+            + "  mismatched: buildVerifyPayload(\n"
+            + "    { holder: 'did:key:z6MkHolderA' },\n"
+            + "    extractPersonaMetadata({ type: 'profile_sync', did: 'did:key:z6MkHolderB', nostr_pubkey_hex: PUB, derivation_level: 3 })\n"
+            + "  ),\n"
+            + "  levelZero: buildVerifyPayload(\n"
+            + "    { holder: 'did:key:z6MkZero' },\n"
+            + "    extractPersonaMetadata({ type: 'profile_sync', did: 'did:key:z6MkZero', nostr_pubkey_hex: PUB, level: 0 })\n"
+            + "  ),\n"
+            + "  levelOutOfRange: buildVerifyPayload(\n"
+            + "    { holder: 'did:key:z6MkFive' },\n"
+            + "    extractPersonaMetadata({ type: 'profile_sync', did: 'did:key:z6MkFive', nostr_pubkey_hex: 'not-hex', derivation_level: 5 })\n"
+            + "  ),\n"
+            + "  legacyNoProfile: buildVerifyPayload({ holder: 'did:key:z6MkLegacy' }, null),\n"
+            + "};\n"
+            + "process.stdout.write(JSON.stringify(results));\n"
+        )
+
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        results = json.loads(proc.stdout)
+
+        self.assertEqual(results["matched"]["nostr_pubkey_hex"], SAMPLE_NOSTR_PUBKEY)
+        self.assertEqual(results["matched"]["derivation_level"], 2)
+
+        self.assertNotIn("nostr_pubkey_hex", results["mismatched"])
+        self.assertNotIn("derivation_level", results["mismatched"])
+
+        self.assertEqual(results["levelZero"]["nostr_pubkey_hex"], SAMPLE_NOSTR_PUBKEY)
+        self.assertNotIn("derivation_level", results["levelZero"])
+
+        self.assertNotIn("nostr_pubkey_hex", results["levelOutOfRange"])
+        self.assertNotIn("derivation_level", results["levelOutOfRange"])
+
+        self.assertNotIn("nostr_pubkey_hex", results["legacyNoProfile"])
+        self.assertNotIn("derivation_level", results["legacyNoProfile"])
+        self.assertEqual(results["legacyNoProfile"]["challenge"], "chal-phase4b")

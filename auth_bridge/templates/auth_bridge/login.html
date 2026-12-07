@@ -302,6 +302,10 @@
             cancelBtn.onclick = () => {
                 console.log("WS: Kill Switch pressed, closing socket");
                 cancelled = true;
+                if (window._profileWaitTimer) {
+                    clearTimeout(window._profileWaitTimer);
+                    window._profileWaitTimer = null;
+                }
                 if (socket) { socket.close(); socket = null; }
                 window.activeSovereignSocket = null;
                 window.sovereignConnectionLock = "IDLE";
@@ -412,9 +416,75 @@
             document.getElementById('step2-subtitle').textContent =
                 'Sign the challenge using your iyou_home desktop app.';
 
+            if (typeof window._sendProfileProbe === 'function') {
+                window._sendProfileProbe();
+            }
             if (typeof window._sendSignChallenge === 'function') {
                 window._sendSignChallenge();
             }
+        }
+
+        function normalizeNostrPubkeyHex(value) {
+            if (typeof value !== 'string') return null;
+            const candidate = value.trim().toLowerCase();
+            return /^[0-9a-f]{64}$/.test(candidate) ? candidate : null;
+        }
+
+        function normalizeDerivationLevel(value) {
+            if (value === null || value === undefined || typeof value === 'boolean') return null;
+            if (typeof value === 'string' && value.trim() === '') return null;
+            const parsed = Number(value);
+            if (!Number.isInteger(parsed)) return null;
+            if (parsed < 1 || parsed > 4) return null;
+            return parsed;
+        }
+
+        function extractPersonaMetadata(message) {
+            if (!message || typeof message !== 'object') return null;
+            const source = (message.profile && typeof message.profile === 'object') ? message.profile : message;
+            const rawDid = typeof source.did === 'string'
+                ? source.did.trim()
+                : (typeof message.did === 'string' ? message.did.trim() : '');
+            if (!rawDid) return null;
+            const nostrPubkeyHex = normalizeNostrPubkeyHex(
+                source.nostr_pubkey_hex !== undefined ? source.nostr_pubkey_hex : message.nostr_pubkey_hex
+            );
+            const rawLevel = source.derivation_level !== undefined
+                ? source.derivation_level
+                : (source.level !== undefined
+                    ? source.level
+                    : (message.derivation_level !== undefined ? message.derivation_level : message.level));
+            const derivationLevel = normalizeDerivationLevel(rawLevel);
+            return {
+                did: rawDid,
+                nostr_pubkey_hex: nostrPubkeyHex,
+                derivation_level: derivationLevel
+            };
+        }
+
+        function buildVerifyPayload(vpData, personaMeta) {
+            const payload = {
+                verifiable_presentation: vpData,
+                challenge: currentChallenge,
+                next_url: currentNextUrl
+            };
+            if (!personaMeta || typeof personaMeta !== 'object') return payload;
+            const profileDid = typeof personaMeta.did === 'string' ? personaMeta.did.trim() : '';
+            const vpHolder = (vpData && typeof vpData === 'object' && typeof vpData.holder === 'string')
+                ? vpData.holder.trim()
+                : '';
+            if (!profileDid || !vpHolder || profileDid !== vpHolder) {
+                return payload;
+            }
+            const nostrPubkeyHex = normalizeNostrPubkeyHex(personaMeta.nostr_pubkey_hex);
+            if (nostrPubkeyHex) {
+                payload.nostr_pubkey_hex = nostrPubkeyHex;
+            }
+            const derivationLevel = normalizeDerivationLevel(personaMeta.derivation_level);
+            if (derivationLevel !== null) {
+                payload.derivation_level = derivationLevel;
+            }
+            return payload;
         }
 
         // Step 2: Sign via iyou_home native socket
@@ -446,6 +516,9 @@
 
             let signatureReceived = false;
             let challengeSent = false;
+            let profileProbeSent = false;
+            let latestPersonaMeta = null;
+            let pendingVpForVerify = null;
 
             const nudgeTimer = setTimeout(() => {
                 if (!signatureReceived && !document.getElementById('manualSection').classList.contains('hidden')) {
@@ -460,6 +533,11 @@
             }, 1500);
 
             window._signTimeout = setTimeout(() => {
+                if (window._profileWaitTimer) {
+                    clearTimeout(window._profileWaitTimer);
+                    window._profileWaitTimer = null;
+                }
+                pendingVpForVerify = null;
                 if (iyouSocket) iyouSocket.close();
                 isSigningInProgress = false;
                 boredLink.classList.add('hidden');
@@ -468,9 +546,21 @@
                 );
             }, 60000);
 
+            function sendProfileProbe() {
+                if (profileProbeSent) return;
+                if (!iyouSocket || iyouSocket.readyState !== WebSocket.OPEN) return;
+                profileProbeSent = true;
+                try {
+                    iyouSocket.send(JSON.stringify({ type: 'get_profile' }));
+                } catch (_) {
+                    profileProbeSent = false;
+                }
+            }
+
             function sendSignChallenge() {
                 if (challengeSent) return;
                 if (!iyouSocket || iyouSocket.readyState !== WebSocket.OPEN || !currentChallenge) return;
+                sendProfileProbe();
                 challengeSent = true;
                 const msg = {
                     type: 'sign',
@@ -484,6 +574,7 @@
                     'Waiting for signature in iyou_home...';
             }
 
+            window._sendProfileProbe = sendProfileProbe;
             window._sendSignChallenge = sendSignChallenge;
 
             // 1. Ensure a fresh challenge is fetched (or reuse existing interaction challenge)
@@ -506,7 +597,30 @@
 
             function attachSocketListener(sock) {
                 if (!sock) return;
-                sock.addEventListener('message', function onMessage(event) {
+
+                function finalizeSignatureVerify(vpToVerify) {
+                    if (!vpToVerify) return;
+                    const vp = vpToVerify;
+                    pendingVpForVerify = null;
+                    if (window._profileWaitTimer) {
+                        clearTimeout(window._profileWaitTimer);
+                        window._profileWaitTimer = null;
+                    }
+                    sock.removeEventListener('message', onMessage);
+                    try {
+                        submitVerify(vp, latestPersonaMeta).catch(() => {
+                            isSigningInProgress = false;
+                            document.querySelector('#signingLoading p').textContent =
+                                'Error: Verification Failed (Check CSRF)';
+                        });
+                    } catch (err) {
+                        isSigningInProgress = false;
+                        document.querySelector('#signingLoading p').textContent =
+                            'Error: Verification Failed (Check CSRF)';
+                    }
+                }
+
+                function onMessage(event) {
                     console.log("WS: Message Received:", event.data);
                     let data;
                     try {
@@ -515,11 +629,50 @@
                         console.warn("WS: Non-JSON message ignored:", event.data);
                         return;
                     }
-                    if (data.type !== 'signature' || !data.vp) {
+                    if (!data || typeof data !== 'object') {
+                        return;
+                    }
+                    if (
+                        data.type === 'profile_sync' ||
+                        data.type === 'profile' ||
+                        data.type === 'profile_response' ||
+                        data.type === 'get_profile_response'
+                    ) {
+                        const parsedMeta = extractPersonaMetadata(data);
+                        if (parsedMeta) {
+                            latestPersonaMeta = parsedMeta;
+                        }
+                        if (pendingVpForVerify) {
+                            finalizeSignatureVerify(pendingVpForVerify);
+                        }
+                        return;
+                    }
+                    if ((data.type !== 'signature' && data.type !== 'signed') || !data.vp) {
                         console.log("WS: Ignoring message type:", data.type);
                         return;
                     }
                     console.log("Success: Intercepted structured W3C Verifiable Presentation payload.");
+
+                    if (data.profile && typeof data.profile === 'object') {
+                        const embeddedProfile = extractPersonaMetadata(data.profile);
+                        if (embeddedProfile) {
+                            latestPersonaMeta = embeddedProfile;
+                        }
+                    } else if (
+                        data.nostr_pubkey_hex !== undefined ||
+                        data.derivation_level !== undefined ||
+                        data.level !== undefined
+                    ) {
+                        const inlineMeta = extractPersonaMetadata({
+                            did: typeof data.did === 'string' ? data.did : (data.vp && data.vp.holder),
+                            nostr_pubkey_hex: data.nostr_pubkey_hex,
+                            derivation_level: data.derivation_level,
+                            level: data.level
+                        });
+                        if (inlineMeta) {
+                            latestPersonaMeta = inlineMeta;
+                        }
+                    }
 
                     const targetSignature = data.vp.proof && (data.vp.proof.proofValue || data.vp.proof.signatureValue);
                     const targetHolderDid = data.vp.holder;
@@ -541,19 +694,19 @@
                     document.querySelector('#signingLoading .checkmark').classList.remove('hidden');
                     document.querySelector('#signingLoading p').textContent =
                         'Identity Verified. Entering application...';
-                    sock.removeEventListener('message', onMessage);
-                    try {
-                        submitVerify(data.vp).catch(() => {
-                            isSigningInProgress = false;
-                            document.querySelector('#signingLoading p').textContent =
-                                'Error: Verification Failed (Check CSRF)';
-                        });
-                    } catch (err) {
-                        isSigningInProgress = false;
-                        document.querySelector('#signingLoading p').textContent =
-                            'Error: Verification Failed (Check CSRF)';
+
+                    if (latestPersonaMeta || !profileProbeSent || sock.readyState !== WebSocket.OPEN) {
+                        finalizeSignatureVerify(data.vp);
+                        return;
                     }
-                });
+                    pendingVpForVerify = data.vp;
+                    window._profileWaitTimer = setTimeout(() => {
+                        window._profileWaitTimer = null;
+                        finalizeSignatureVerify(pendingVpForVerify);
+                    }, 250);
+                }
+
+                sock.addEventListener('message', onMessage);
             }
 
             if (window.activeSovereignSocket) {
@@ -565,6 +718,11 @@
                 clearTimeout(nudgeTimer);
                 clearTimeout(window._signTimeout);
                 window._signTimeout = null;
+                if (window._profileWaitTimer) {
+                    clearTimeout(window._profileWaitTimer);
+                    window._profileWaitTimer = null;
+                }
+                pendingVpForVerify = null;
                 isSigningInProgress = false;
                 boredLink.classList.add('hidden');
                 if (iyouSocket) { iyouSocket.close(); iyouSocket = null; }
@@ -573,7 +731,8 @@
         }
 
         // Submit VP to the verify endpoint
-        function submitVerify(vpData) {
+        function submitVerify(vpData, personaMeta = null) {
+            const verifyPayload = buildVerifyPayload(vpData, personaMeta);
             console.log("Sending VP to Verify:", vpData);
             return fetch(VERIFY_URL, {
                 method: 'POST',
@@ -581,11 +740,7 @@
                     'Content-Type': 'application/json',
                     'X-CSRFToken': window.csrfToken
                 },
-                body: JSON.stringify({
-                    verifiable_presentation: vpData,
-                    challenge: currentChallenge,
-                    next_url: currentNextUrl
-                })
+                body: JSON.stringify(verifyPayload)
             })
             .then(response => {
                 const contentType = response.headers.get('content-type') || '';
