@@ -41,6 +41,7 @@ env = environ.Env(
     IDP_WUN_URL=(str, "http://127.0.0.1:8001"),
     IDP_HOME_URL=(str, "http://iyou-home.user.svc.cluster.local:9000"),
     IDP_HOME_WS_URL=(str, "wss://home.iyou.me:9001/"),
+    IYOU_LINK_BASE_URL=(str, "https://link.iyou.me"),
     IDP_WEB_DID_NAMESPACE=(str, "did:web:iyou.me"),
     IDP_NODE_ROLE=(str, "community_peer"),
     IDP_OPERATOR_NAME=(str, ""),
@@ -134,6 +135,7 @@ IDP_BASE_URL = env("IDP_BASE_URL")
 IDP_WUN_URL = env("IDP_WUN_URL")
 IDP_HOME_URL = env("IDP_HOME_URL")
 IDP_HOME_WS_URL = env("IDP_HOME_WS_URL")
+IYOU_LINK_BASE_URL = env("IYOU_LINK_BASE_URL")
 EMAIL_HOST = env("EMAIL_HOST", default="smtp.mail.me.com")
 EMAIL_PORT = env.int("EMAIL_PORT", default=587)
 EMAIL_USE_TLS = env.bool("EMAIL_USE_TLS", default=True)

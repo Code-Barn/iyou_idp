@@ -19,7 +19,11 @@ from typing import Any
 from auth_bridge.resilient_cache import cache
 from oidc_provider.lib.claims import ScopeClaims
 
-from auth_bridge.models import SovereignInfrastructureLease
+from auth_bridge.models import (
+    VALID_DERIVATION_LEVELS,
+    SovereignInfrastructureLease,
+    normalize_nostr_pubkey_hex,
+)
 from auth_bridge.tokens import inject_dependent_claims
 
 logger = logging.getLogger(__name__)
@@ -46,6 +50,16 @@ def custom_userinfo_claims(claims: dict, user: Any, request: Any = None) -> dict
     graduated_from_did = getattr(user, "graduated_from_did", None)
     if graduated_from_did:
         claims["graduated_from_did"] = graduated_from_did
+    nostr_pubkey_hex = normalize_nostr_pubkey_hex(getattr(user, "nostr_pubkey_hex", ""))
+    if nostr_pubkey_hex:
+        claims["nostr_pubkey_hex"] = nostr_pubkey_hex
+    derivation_level = getattr(user, "derivation_level", None)
+    if (
+        isinstance(derivation_level, int)
+        and not isinstance(derivation_level, bool)
+        and derivation_level in VALID_DERIVATION_LEVELS
+    ):
+        claims["derivation_level"] = derivation_level
     claims["amr"] = [auth_method]
     claims["age_bracket"] = getattr(user, "age_bracket", None)
 
@@ -102,6 +116,16 @@ def custom_id_token_claims(
     graduated_from_did = getattr(user, "graduated_from_did", None)
     if graduated_from_did:
         id_token["graduated_from_did"] = graduated_from_did
+    nostr_pubkey_hex = normalize_nostr_pubkey_hex(getattr(user, "nostr_pubkey_hex", ""))
+    if nostr_pubkey_hex:
+        id_token["nostr_pubkey_hex"] = nostr_pubkey_hex
+    derivation_level = getattr(user, "derivation_level", None)
+    if (
+        isinstance(derivation_level, int)
+        and not isinstance(derivation_level, bool)
+        and derivation_level in VALID_DERIVATION_LEVELS
+    ):
+        id_token["derivation_level"] = derivation_level
     id_token["amr"] = [auth_method]
     id_token["age_bracket"] = getattr(user, "age_bracket", None)
 
@@ -149,6 +173,8 @@ class CustomScopeClaims(ScopeClaims):
             "preferred_username",
             "account_tier",
             "graduated_from_did",
+            "nostr_pubkey_hex",
+            "derivation_level",
             "amr",
             "email_verified",
             "public_emails",
@@ -169,6 +195,8 @@ class CustomScopeClaims(ScopeClaims):
             "preferred_username",
             "account_tier",
             "graduated_from_did",
+            "nostr_pubkey_hex",
+            "derivation_level",
             "amr",
             "email",
             "email_verified",

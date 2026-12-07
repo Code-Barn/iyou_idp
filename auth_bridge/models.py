@@ -13,14 +13,51 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+import re
 import uuid
+from typing import Any
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
 from django.utils import timezone
 
 from apps.core.dids import managed_user_did
+
+NOSTR_PUBKEY_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+VALID_DERIVATION_LEVELS = frozenset({1, 2, 3, 4})
+
+
+def normalize_nostr_pubkey_hex(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if NOSTR_PUBKEY_HEX_RE.fullmatch(normalized):
+        return normalized
+    return None
+
+
+def validate_derivation_level(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = int(stripped)
+        except ValueError:
+            return None
+    elif isinstance(value, int):
+        parsed = value
+    else:
+        return None
+    if parsed == 0:
+        raise ValidationError("ERR_AIR_GAP_VIOLATION: Level 0 derivation_level is prohibited.")
+    if parsed in VALID_DERIVATION_LEVELS:
+        return parsed
+    return None
 
 
 class SovereignUserManager(BaseUserManager):
@@ -68,6 +105,8 @@ class User(AbstractBaseUser, PermissionsMixin):
     email = models.EmailField(unique=True, db_index=True, blank=True, null=True)
     custodial_did = models.CharField(max_length=255, unique=True, db_index=True)
     graduated_from_did = models.CharField(max_length=255, null=True, blank=True, db_index=True)
+    nostr_pubkey_hex = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    derivation_level = models.PositiveSmallIntegerField(null=True, blank=True)
     account_tier = models.CharField(max_length=20, choices=ACCOUNT_TIERS, default="managed_free")
     is_sovereign = models.BooleanField(default=False)
     email_verified = models.BooleanField(default=False)
@@ -106,10 +145,30 @@ class User(AbstractBaseUser, PermissionsMixin):
         super().clean()
         if self.email == "" or (isinstance(self.email, str) and not self.email.strip()):
             self.email = None
+        if self.nostr_pubkey_hex:
+            normalized_pubkey = normalize_nostr_pubkey_hex(self.nostr_pubkey_hex)
+            if normalized_pubkey is None:
+                raise ValidationError(
+                    {"nostr_pubkey_hex": "Must be a 64-character lowercase hex Secp256k1 public key."}
+                )
+            self.nostr_pubkey_hex = normalized_pubkey
+        if self.derivation_level is not None:
+            if isinstance(self.derivation_level, bool) or self.derivation_level not in VALID_DERIVATION_LEVELS:
+                raise ValidationError(
+                    {"derivation_level": "Must be an integer between 1 and 4 (Level 0 is prohibited)."}
+                )
 
     def save(self, *args, **kwargs):
         if self.email == "" or (isinstance(self.email, str) and not self.email.strip()):
             self.email = None
+        if self.nostr_pubkey_hex:
+            normalized_pubkey = normalize_nostr_pubkey_hex(self.nostr_pubkey_hex)
+            if normalized_pubkey is None:
+                raise ValidationError("nostr_pubkey_hex must be a 64-character lowercase hex string.")
+            self.nostr_pubkey_hex = normalized_pubkey
+        if self.derivation_level is not None:
+            if isinstance(self.derivation_level, bool) or self.derivation_level not in VALID_DERIVATION_LEVELS:
+                raise ValidationError("derivation_level must be an integer between 1 and 4.")
         super().save(*args, **kwargs)
 
     def __str__(self):

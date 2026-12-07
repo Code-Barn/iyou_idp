@@ -31,11 +31,18 @@ from urllib.parse import urlparse, parse_qs, urlencode, quote_plus
 
 from django.contrib import messages
 from django.conf import settings as django_settings
+from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
+import requests
 import secrets
 
 from typing import Any
-from .models import User
+from .models import (
+    VALID_DERIVATION_LEVELS,
+    User,
+    normalize_nostr_pubkey_hex,
+    validate_derivation_level,
+)
 from .oidc import custom_userinfo_claims as custom_userinfo_claims
 from .backend import evaluate_sovereign_admin_posture
 from .invite_tokens import InviteTokenError, parse_token_input, verify_invite_token
@@ -71,6 +78,96 @@ def _is_emergency_bypass_enabled() -> bool:
         getattr(django_settings, "DEBUG", False) is True
         and getattr(django_settings, "IDP_ALLOW_EMERGENCY_BYPASS", False) is True
     )
+
+
+def _extract_sovereign_persona_metadata(
+    body: dict[str, Any],
+    vp_json: Any,
+) -> tuple[str | None, int | None, JsonResponse | None]:
+    vp_dict = vp_json if isinstance(vp_json, dict) else {}
+    meta_dict = vp_dict.get("metadata") if isinstance(vp_dict.get("metadata"), dict) else {}
+
+    raw_pubkey = body.get("nostr_pubkey_hex")
+    if raw_pubkey is None:
+        raw_pubkey = vp_dict.get("nostr_pubkey_hex")
+    if raw_pubkey is None:
+        raw_pubkey = meta_dict.get("nostr_pubkey_hex")
+
+    raw_level = body.get("derivation_level")
+    if raw_level is None:
+        raw_level = vp_dict.get("derivation_level")
+    if raw_level is None:
+        raw_level = meta_dict.get("derivation_level")
+
+    try:
+        derivation_level = validate_derivation_level(raw_level)
+    except ValidationError:
+        return (
+            None,
+            None,
+            JsonResponse(
+                {
+                    "error": "ERR_AIR_GAP_VIOLATION",
+                    "error_description": "Level 0 anchor identities cannot authenticate online.",
+                },
+                status=400,
+            ),
+        )
+
+    nostr_pubkey_hex = normalize_nostr_pubkey_hex(raw_pubkey)
+    return nostr_pubkey_hex, derivation_level, None
+
+
+def _apply_sovereign_persona_metadata(
+    user: Any,
+    nostr_pubkey_hex: str | None,
+    derivation_level: int | None,
+) -> None:
+    update_fields: list[str] = []
+    if nostr_pubkey_hex and user.nostr_pubkey_hex != nostr_pubkey_hex:
+        user.nostr_pubkey_hex = nostr_pubkey_hex
+        update_fields.append("nostr_pubkey_hex")
+
+    if derivation_level in VALID_DERIVATION_LEVELS:
+        if user.derivation_level != derivation_level:
+            user.derivation_level = derivation_level
+            update_fields.append("derivation_level")
+    elif (user.custodial_did or "").startswith("did:key:") and user.derivation_level is None:
+        user.derivation_level = 1
+        update_fields.append("derivation_level")
+
+    if update_fields:
+        user.save(update_fields=[*update_fields, "updated_at"])
+
+
+@require_GET
+def well_known_nostr_json(request: HttpRequest) -> HttpResponse:
+    base_url = getattr(django_settings, "IYOU_LINK_BASE_URL", "https://link.iyou.me").rstrip("/")
+    upstream_url = f"{base_url}/.well-known/nostr.json"
+    name_param = (request.GET.get("name") or "").strip()
+    params = {"name": name_param} if name_param else None
+
+    payload: dict[str, Any] = {"names": {}, "relays": {}}
+    try:
+        upstream_resp = requests.get(
+            upstream_url,
+            params=params,
+            timeout=1.5,
+            headers={"Accept": "application/json"},
+        )
+        if upstream_resp.status_code == 200:
+            parsed = upstream_resp.json()
+            if isinstance(parsed, dict) and isinstance(parsed.get("names"), dict):
+                payload = parsed
+                if "relays" not in payload or not isinstance(payload.get("relays"), dict):
+                    payload["relays"] = {}
+    except Exception as exc:
+        logger.warning("Apex /.well-known/nostr.json proxy failed open: %s", exc)
+
+    response = JsonResponse(payload, status=200)
+    response["Access-Control-Allow-Origin"] = "*"
+    response["Cache-Control"] = "public, max-age=60"
+    return response
 
 
 def _build_vp_verification_candidates(vp_json: dict[str, Any], holder_did: str) -> list[bytes]:
@@ -497,6 +594,10 @@ def verify_signature(request):
             vp_json = json.loads(vp_json)
         print(f"DEBUG: VP Keys received: {vp_json.keys()}", flush=True)
 
+        nostr_pubkey_hex, derivation_level, meta_err = _extract_sovereign_persona_metadata(data, vp_json)
+        if meta_err is not None:
+            return meta_err
+
         # Detect W3C Verifiable Presentation proof envelope
         if "VerifiablePresentation" in vp_json.get("type", []):
             proof = vp_json.get("proof", {})
@@ -580,6 +681,7 @@ def verify_signature(request):
                             return gate_resp
                         user, created = User.objects.get_or_create(custodial_did=holder_did, defaults={"email": None})
                         user = evaluate_sovereign_admin_posture(user)
+                        _apply_sovereign_persona_metadata(user, nostr_pubkey_hex, derivation_level)
                         if user.is_active:
                             user.backend = "django.contrib.auth.backends.ModelBackend"
                             login(request, user)
@@ -612,6 +714,7 @@ def verify_signature(request):
 
                 user, created = User.objects.get_or_create(custodial_did=holder_did, defaults={"email": None})
                 user = evaluate_sovereign_admin_posture(user)
+                _apply_sovereign_persona_metadata(user, nostr_pubkey_hex, derivation_level)
 
                 if not user.is_active:
                     return JsonResponse({"error": "User account is disabled"}, status=403)
@@ -668,6 +771,7 @@ def verify_signature(request):
 
         user, created = User.objects.get_or_create(custodial_did=did, defaults={"email": None})
         user = evaluate_sovereign_admin_posture(user)
+        _apply_sovereign_persona_metadata(user, nostr_pubkey_hex, derivation_level)
 
         if not user.is_active:
             return JsonResponse({
@@ -804,6 +908,10 @@ def mobile_verify_signature(request):
         if isinstance(vp_json, str):
             vp_json = json.loads(vp_json)
 
+        nostr_pubkey_hex, derivation_level, meta_err = _extract_sovereign_persona_metadata(body, vp_json)
+        if meta_err is not None:
+            return meta_err
+
         # Detect W3C Verifiable Presentation proof envelope
         if "VerifiablePresentation" in vp_json.get("type", []):
             proof = vp_json.get("proof", {})
@@ -884,13 +992,27 @@ def mobile_verify_signature(request):
                         bypass_cached = json.loads(bypass_raw)
                         bypass_cached["status"] = "solved"
                         bypass_cached["did"] = holder_did
+                        if nostr_pubkey_hex:
+                            bypass_cached["nostr_pubkey_hex"] = nostr_pubkey_hex
+                        if derivation_level is not None:
+                            bypass_cached["derivation_level"] = derivation_level
                         cache.set(challenge, json.dumps(bypass_cached), timeout=300)
+                        existing_mobile_user = User.objects.filter(custodial_did=holder_did).first()
+                        if existing_mobile_user is not None:
+                            _apply_sovereign_persona_metadata(existing_mobile_user, nostr_pubkey_hex, derivation_level)
                         return JsonResponse({"solved": True})
                     return JsonResponse({"error": "Invalid master key signature"}, status=401)
 
                 cached["status"] = "solved"
                 cached["did"] = holder_did
+                if nostr_pubkey_hex:
+                    cached["nostr_pubkey_hex"] = nostr_pubkey_hex
+                if derivation_level is not None:
+                    cached["derivation_level"] = derivation_level
                 cache.set(challenge, json.dumps(cached), timeout=300)
+                existing_mobile_user = User.objects.filter(custodial_did=holder_did).first()
+                if existing_mobile_user is not None:
+                    _apply_sovereign_persona_metadata(existing_mobile_user, nostr_pubkey_hex, derivation_level)
 
                 return JsonResponse({"solved": True})
 
@@ -911,7 +1033,14 @@ def mobile_verify_signature(request):
 
         cached['status'] = 'solved'
         cached['did'] = did
+        if nostr_pubkey_hex:
+            cached['nostr_pubkey_hex'] = nostr_pubkey_hex
+        if derivation_level is not None:
+            cached['derivation_level'] = derivation_level
         cache.set(challenge, json.dumps(cached), timeout=300)
+        existing_mobile_user = User.objects.filter(custodial_did=did).first()
+        if existing_mobile_user is not None:
+            _apply_sovereign_persona_metadata(existing_mobile_user, nostr_pubkey_hex, derivation_level)
 
         return JsonResponse({'solved': True})
 
@@ -949,6 +1078,11 @@ def check_challenge_status(request, challenge_id):
 
     user, created = User.objects.get_or_create(custodial_did=did, defaults={"email": None})
     user = evaluate_sovereign_admin_posture(user)
+    _apply_sovereign_persona_metadata(
+        user,
+        normalize_nostr_pubkey_hex(cached.get("nostr_pubkey_hex")),
+        cached.get("derivation_level") if cached.get("derivation_level") in VALID_DERIVATION_LEVELS else None,
+    )
 
     if not user.is_active:
         return JsonResponse(
