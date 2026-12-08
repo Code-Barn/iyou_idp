@@ -258,6 +258,64 @@ def _get_default_wun_landing_url() -> str:
 DEFAULT_NEXT_URL = _get_default_wun_landing_url()
 
 
+def _is_oidc_authorize_url(uri: str) -> bool:
+    if not uri:
+        return False
+    parsed = urlparse(uri)
+    params = parse_qs(parsed.query)
+    return bool(
+        params.get("client_id")
+        and params.get("redirect_uri")
+        and params.get("response_type")
+    ) or parsed.path.rstrip("/") == "/openid/authorize"
+
+
+def _is_default_direct_landing(next_url: str) -> bool:
+    candidate = (next_url or "").strip()
+    if not candidate:
+        return True
+    if _is_oidc_authorize_url(candidate):
+        return False
+    wun_base = getattr(django_settings, "IDP_WUN_URL", "https://wun.iyou.me").rstrip("/")
+    wun_landing = _get_default_wun_landing_url()
+    default_targets = {
+        wun_base,
+        f"{wun_base}/",
+        wun_landing,
+        wun_landing.rstrip("/"),
+        DEFAULT_NEXT_URL,
+        DEFAULT_NEXT_URL.rstrip("/"),
+    }
+    return candidate in default_targets or candidate.rstrip("/") in default_targets
+
+
+def _build_new_user_onboarding_url(wun_target: str | None = None) -> str:
+    link_base = getattr(django_settings, "IYOU_LINK_BASE_URL", "https://link.iyou.me").rstrip("/")
+    wun_dest = (wun_target or "").strip() or _get_default_wun_landing_url()
+    return f"{link_base}/manager?{urlencode({'onboarding': '1', 'next': wun_dest})}"
+
+
+def _resolve_post_auth_redirect(
+    next_url: str,
+    user: Any,
+    *,
+    is_new_user: bool,
+    wun_target: str | None = None,
+    resolve_oidc: bool = True,
+) -> str:
+    if resolve_oidc and next_url:
+        oidc_redirect = _build_oidc_redirect(next_url, user)
+        if oidc_redirect is not None:
+            return oidc_redirect
+    if is_new_user and _is_default_direct_landing(next_url):
+        onboarding_url = _build_new_user_onboarding_url(wun_target=wun_target)
+        if _is_safe_public_redirect(onboarding_url):
+            return onboarding_url
+    if next_url and _is_safe_public_redirect(next_url):
+        return next_url
+    return (wun_target or "").strip() or _get_default_wun_landing_url()
+
+
 def _gate_enabled():
     return bool(getattr(django_settings, "SYSTEM_GATE_ENABLED", True))
 
@@ -688,7 +746,12 @@ def verify_signature(request):
                             request.session["auth_method"] = "did:websocket"
                             cache.set(f"user_auth_method:{user.id}", "did:websocket", 86400)
                             cache.delete(challenge)
-                            redirect_url = next_url if _is_safe_public_redirect(next_url) else DEFAULT_NEXT_URL
+                            redirect_url = _resolve_post_auth_redirect(
+                                next_url,
+                                user,
+                                is_new_user=created,
+                                resolve_oidc=False,
+                            )
                             response_data = {
                                 "success": True,
                                 "redirect_url": redirect_url,
@@ -726,7 +789,12 @@ def verify_signature(request):
 
                 cache.delete(challenge)
 
-                redirect_url = next_url if _is_safe_public_redirect(next_url) else DEFAULT_NEXT_URL
+                redirect_url = _resolve_post_auth_redirect(
+                    next_url,
+                    user,
+                    is_new_user=created,
+                    resolve_oidc=False,
+                )
 
                 response_data = {
                     "success": True,
@@ -784,9 +852,7 @@ def verify_signature(request):
         cache.set(f"user_auth_method:{user.id}", "did:websocket", 86400)
 
         # Bypass the OIDC consent page: generate an auth code right here
-        redirect_url = _build_oidc_redirect(next_url, user)
-        if redirect_url is None:
-            redirect_url = next_url if _is_safe_public_redirect(next_url) else DEFAULT_NEXT_URL
+        redirect_url = _resolve_post_auth_redirect(next_url, user, is_new_user=created)
 
         response_data = {
             'success': True,
@@ -1095,9 +1161,7 @@ def check_challenge_status(request, challenge_id):
     request.session["auth_method"] = "did:oob_qr"
     cache.set(f"user_auth_method:{user.id}", "did:oob_qr", 86400)
 
-    redirect_url = _build_oidc_redirect(next_url, user)
-    if redirect_url is None:
-        redirect_url = next_url if _is_safe_public_redirect(next_url) else DEFAULT_NEXT_URL
+    redirect_url = _resolve_post_auth_redirect(next_url, user, is_new_user=created)
 
     cache.delete(challenge_id)
 
@@ -1270,6 +1334,7 @@ class VerifyEmailView(View):
 
         # Resolve User by email: update existing or provision new
         user = User.objects.filter(email=email).first()
+        created = user is None
         if user:
             user.email_verified = True
             if not user.email_verified_at:
@@ -1320,23 +1385,20 @@ class VerifyEmailView(View):
         request.session["auth_method"] = "otp:email"
         cache.set(f"user_auth_method:{user.id}", "otp:email", 86400)
 
-        # GDPR Legal Disclaimer Interlocking
-        if user.show_legal_disclaimer:
-            request.session["post_disclaimer_redirect"] = next_url
+        redirect_url = _resolve_post_auth_redirect(next_url, user, is_new_user=created)
+        gate_next = next_url if _is_oidc_authorize_url(next_url) else redirect_url
 
-        # OIDC Handshake Continuity
-        redirect_url = _build_oidc_redirect(next_url, user)
-        if redirect_url is None:
-            redirect_url = next_url if _is_safe_public_redirect(next_url) else getattr(django_settings, "IDP_WUN_URL", DEFAULT_NEXT_URL)
+        if user.show_legal_disclaimer:
+            request.session["post_disclaimer_redirect"] = gate_next
 
         if is_get:
             if getattr(user, "age_bracket", None) is None:
-                request.session["post_age_gate_redirect"] = next_url
+                request.session["post_age_gate_redirect"] = gate_next
                 age_gate_base = reverse("auth_bridge:age_gate")
-                return HttpResponseRedirect(f"{age_gate_base}?next={quote_plus(next_url)}")
+                return HttpResponseRedirect(f"{age_gate_base}?next={quote_plus(gate_next)}")
             if user.show_legal_disclaimer:
                 disclaimer_base = reverse("auth_bridge:legal_disclaimer")
-                return HttpResponseRedirect(f"{disclaimer_base}?next={quote_plus(next_url)}")
+                return HttpResponseRedirect(f"{disclaimer_base}?next={quote_plus(gate_next)}")
             return HttpResponseRedirect(redirect_url)
 
         return JsonResponse({
@@ -1544,6 +1606,7 @@ class LoginPageView(View):
                 'passkeys': passkeys,
                 'home_ws_url': django_settings.IDP_HOME_WS_URL,
                 'wun_url': django_settings.IDP_WUN_URL,
+                'link_manager_url': f"{django_settings.IYOU_LINK_BASE_URL.rstrip('/')}/manager",
                 'idp_base_url': django_settings.IDP_BASE_URL,
                 'sso_auto_enabled': request.COOKIES.get('iyou_sso_opt_out') != '1',
             }
@@ -2086,18 +2149,18 @@ def redeem_beta_invite(request):
             cache.set(f"user_auth_method:{user.id}", "did:websocket", 86400)
             logger.info("SYSTEM GATE: auto-login granted after invite redemption for verified DID %s", pending_did)
 
+            effective_next = _resolve_post_auth_redirect(next_url, user, is_new_user=created)
+            gate_next = next_url if _is_oidc_authorize_url(next_url) else effective_next
+
             if getattr(user, "show_legal_disclaimer", True):
-                request.session['post_disclaimer_redirect'] = next_url
+                request.session['post_disclaimer_redirect'] = gate_next
                 try:
                     disclaimer_base = reverse('auth_bridge:legal_disclaimer')
                 except Exception:
                     disclaimer_base = reverse('legal_disclaimer')
-                return HttpResponseRedirect(f"{disclaimer_base}?next={quote_plus(next_url)}")
+                return HttpResponseRedirect(f"{disclaimer_base}?next={quote_plus(gate_next)}")
 
-            redirect_url = _build_oidc_redirect(next_url, user)
-            if redirect_url is None:
-                redirect_url = next_url if _is_safe_public_redirect(next_url) else DEFAULT_NEXT_URL
-            return HttpResponseRedirect(redirect_url)
+            return HttpResponseRedirect(effective_next)
 
         target = next_url if _is_safe_public_redirect(next_url) else DEFAULT_NEXT_URL
         return HttpResponseRedirect(target)

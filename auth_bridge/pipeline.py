@@ -85,7 +85,7 @@ def process_oauth_identity(
             provider_name,
             provider_uid,
         )
-        return {"action": "login", "user": user}
+        return {"action": "login", "user": user, "is_new_user": False}
 
     matched_user = User.objects.select_related("merged_into").filter(email=email).first()
     if not matched_user:
@@ -159,7 +159,7 @@ def process_oauth_identity(
             provider_name,
             email,
         )
-        return {"action": "login", "user": existing_user}
+        return {"action": "login", "user": existing_user, "is_new_user": False}
 
     new_user = User.objects.create_user(
         email=email,
@@ -181,7 +181,7 @@ def process_oauth_identity(
         email,
         provider_name,
     )
-    return {"action": "login", "user": new_user}
+    return {"action": "login", "user": new_user, "is_new_user": True}
 
 
 def confirm_password_and_link(

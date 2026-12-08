@@ -420,7 +420,12 @@ class OAuthCallbackView(View):
         # strengthen their anti-Sybil posture with an OS-enclave hardware
         # key assertion before the session is established.
 
-        return self._complete_login(request, user, provider)
+        return self._complete_login(
+            request,
+            user,
+            provider,
+            is_new_user=bool(result.get("is_new_user", False)),
+        )
 
     # ── back-channel HTTP helpers ─────────────────────────────────────────
 
@@ -503,8 +508,14 @@ class OAuthCallbackView(View):
 
     # ── session finalisation ──────────────────────────────────────────────
 
-    def _complete_login(self, request: Any, user: Any, provider: str = "") -> HttpResponse:
-        from .views import _gate_response
+    def _complete_login(
+        self,
+        request: Any,
+        user: Any,
+        provider: str = "",
+        is_new_user: bool = False,
+    ) -> HttpResponse:
+        from .views import _gate_response, _resolve_post_auth_redirect
         gate_resp = _gate_response(request, user.custodial_did)
         if gate_resp is not None:
             return gate_resp
@@ -517,18 +528,15 @@ class OAuthCallbackView(View):
         cache.set(f"user_auth_method:{user.id}", auth_method, 86400)
 
         pending_next = request.session.pop(SESSION_KEY_OAUTH_NEXT, None)
-
-        if pending_next:
-            from .views import _build_oidc_redirect
-            oidc_redirect = _build_oidc_redirect(pending_next, user)
-            if oidc_redirect is not None:
-                target_url = oidc_redirect
-            else:
-                target_url = pending_next
-        else:
-            target_url = settings.IDP_WUN_URL
+        target_url = _resolve_post_auth_redirect(
+            pending_next or "",
+            user,
+            is_new_user=is_new_user,
+            wun_target=settings.IDP_WUN_URL,
+        )
 
         if getattr(user, "show_legal_disclaimer", True):
+            request.session["post_disclaimer_redirect"] = target_url
             disclaimer_url = f"{reverse('auth_bridge:legal_disclaimer')}?{urlencode({'next': target_url})}"
             return HttpResponseRedirect(disclaimer_url)
 
