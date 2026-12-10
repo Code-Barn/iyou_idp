@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Sovereign Identity Dashboard | iyou</title>
+    <title>Account, OIDC Identity &amp; Verified Emails | iyou.me</title>
     <link rel="icon" type="image/png" href="{% static 'auth_bridge/img/logo_square.png' %}">
     <link rel="stylesheet" href="{% static 'css/output.css' %}">
     <style>
@@ -43,25 +43,62 @@
                 </div>
                 <div>
                     <div class="flex items-center gap-2.5 flex-wrap">
-                        <h1 class="text-2xl font-bold text-gray-900 tracking-tight">Sovereign Identity Dashboard</h1>
+                        <h1 class="text-2xl font-bold text-gray-900 tracking-tight">Account, OIDC Identity &amp; Verified Emails</h1>
                         {% if account_tier == 'sovereign' or user.is_sovereign %}
-                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold uppercase tracking-wider bg-emerald-100 text-emerald-800 border border-emerald-200">
-                            SOVEREIGN
+                        <span id="account-custody-badge"
+                              class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold tracking-wider bg-emerald-100 text-emerald-800 border border-emerald-200"
+                              title="Custody Tier: {{ custody_tier_label|default:'Sovereign (did:key)' }}">
+                            {% if custody_tier_label == 'T2 Mobile Sovereign' %}T2 MOBILE SOVEREIGN{% elif custody_tier_label == 'T3 Desktop Sovereign' %}T3 DESKTOP SOVEREIGN{% else %}SOVEREIGN (did:key){% endif %}
                         </span>
                         {% elif account_tier == 'managed_premium' %}
-                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold uppercase tracking-wider bg-amber-100 text-amber-800 border border-amber-200">
-                            MANAGED PREMIUM
+                        <span id="account-custody-badge"
+                              class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold tracking-wider bg-amber-100 text-amber-800 border border-amber-200"
+                              title="Custody Tier: T1 Managed (did:web) · Premium">
+                            T1 Managed (did:web) · Premium
                         </span>
                         {% else %}
-                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold uppercase tracking-wider bg-indigo-100 text-indigo-800 border border-indigo-200">
-                            MANAGED FREE
+                        <span id="account-custody-badge"
+                              class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold tracking-wider bg-indigo-100 text-indigo-800 border border-indigo-200"
+                              title="Custody Tier: T1 Managed (did:web)">
+                            T1 Managed (did:web)
                         </span>
                         {% endif %}
                     </div>
+                    <p class="text-xs text-gray-500 mt-1">
+                        {% if account_tier == 'sovereign' or user.is_sovereign %}
+                        OIDC identity &amp; verified emails — private signing keys remain in your local <span class="font-mono">iyou_home</span> or <span class="font-mono">iyou_mobile</span> enclave.
+                        {% else %}
+                        OIDC identity &amp; verified emails — <span class="font-medium text-gray-700">T1 Managed (<span class="font-mono">did:web</span>)</span> account. Graduate to a local enclave anytime.
+                        {% endif %}
+                    </p>
                     <p class="text-xs font-mono text-gray-500 mt-1 flex items-start gap-1.5" title="{{ custodial_did }}">
-                        <span class="text-gray-400 shrink-0 whitespace-nowrap">DID:</span>
+                        <span class="text-gray-400 shrink-0 whitespace-nowrap">Root DID:</span>
                         <span class="min-w-0 break-all">{{ custodial_did }}</span>
                     </p>
+                    {% if derivation_level or nostr_pubkey_hex %}
+                    <div id="account-identity-status" class="mt-2 flex items-center flex-wrap gap-2 text-xs">
+                        {% if derivation_level %}
+                        <span id="account-persona-level-status"
+                              class="inline-flex items-center px-2.5 py-0.5 rounded-full font-mono font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200"
+                              title="Persona Level (RFC-007 derivation depth)">
+                            {% if account_tier == 'sovereign' or user.is_sovereign %}Sovereign · {% endif %}L{{ derivation_level }}
+                        </span>
+                        {% endif %}
+                        {% if nostr_pubkey_hex %}
+                        <span id="account-nostr-status"
+                              class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-mono bg-emerald-100 text-emerald-800 border border-emerald-200"
+                              title="Verified Nostr Secp256k1 pubkey: {{ nostr_pubkey_hex }}">
+                            <span class="font-semibold">Nostr linked</span>
+                            <span>{{ nostr_pubkey_hex|slice:":8" }}…{{ nostr_pubkey_hex|slice:"-6:" }}</span>
+                        </span>
+                        {% else %}
+                        <span id="account-nostr-status"
+                              class="inline-flex items-center px-2.5 py-0.5 rounded-full font-mono bg-gray-100 text-gray-600 border border-gray-200">
+                            Nostr not linked
+                        </span>
+                        {% endif %}
+                    </div>
+                    {% endif %}
                 </div>
             </div>
 
@@ -149,7 +186,7 @@
                     <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clip-rule="evenodd" />
                 </svg>
                 <p>
-                    <strong class="font-semibold text-gray-900">Have an earlier email or OAuth account?</strong> Claim that address here using a one-time verification code to absorb your managed account under this Sovereign identity. Your OAuth logins, passkeys, linked emails, and satellite handles (<span class="font-mono text-[11px]">iyou_wun</span>, Link Deck) consolidate automatically on your next sign-in.
+                    <strong class="font-semibold text-gray-900">Have an earlier email or OAuth account?</strong> Claim that address here using a one-time verification code to absorb your T1 Managed (<span class="font-mono text-[11px]">did:web</span>) account under this Sovereign identity. Your OAuth logins, passkeys, linked emails, and satellite handles (<span class="font-mono text-[11px]">iyou_wun</span>, Link Deck) consolidate automatically on your next sign-in.
                 </p>
             </div>
 
@@ -371,7 +408,7 @@
                         Danger Zone — Purge Account & Node Index
                     </h3>
                     <p class="text-xs text-red-700 mt-0.5">
-                        Permanently erase your identity, credentials, active sessions, and Vault key material across this node (GDPR Art. 17). This action is irreversible.
+                        Permanently erase your iyou.me account, OIDC sessions, verified emails, passkeys, and any T1 Managed (did:web) key on this node (GDPR Art. 17). Local enclave keys in iyou_home or iyou_mobile are not affected. This action is irreversible.
                     </p>
                 </div>
                 <button type="button" id="open-purge-modal-btn"
@@ -547,7 +584,7 @@
                 </button>
             </div>
             <p class="text-xs text-gray-600 leading-relaxed">
-                This action executes a permanent GDPR Article 17 erasure across this identity node. All linked emails, federated identities, credentials, active sessions, and Vault key material will be permanently destroyed.
+                This action executes a permanent GDPR Article 17 erasure across this identity node. All linked emails, federated identities, passkeys, OIDC sessions, and any T1 Managed (did:web) key material on this node will be permanently destroyed. Local enclave keys in iyou_home or iyou_mobile remain under your control.
             </p>
             <p class="text-xs font-medium text-red-800">
                 To confirm permanent deletion, type <strong class="font-mono bg-red-100 px-1.5 py-0.5 rounded text-red-900 font-bold">PURGE</strong> below:

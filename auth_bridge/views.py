@@ -1594,12 +1594,43 @@ class LoginPageView(View):
 
             linked_emails = request.user.linked_emails.all().order_by('-verified_at')
             passkeys = request.user.passkeys.all().order_by('-created_at')
+            account_tier = getattr(request.user, 'account_tier', 'managed_free')
+            is_sovereign = account_tier == 'sovereign' or bool(getattr(request.user, 'is_sovereign', False))
+            auth_method = request.session.get('auth_method', '')
+            if is_sovereign:
+                if auth_method == 'did:oob_qr':
+                    custody_tier_label = 'T2 Mobile Sovereign'
+                elif auth_method == 'did:websocket':
+                    custody_tier_label = 'T3 Desktop Sovereign'
+                else:
+                    custody_tier_label = 'Sovereign (did:key)'
+            elif account_tier == 'managed_premium':
+                custody_tier_label = 'T1 Managed (did:web) · Premium'
+            else:
+                custody_tier_label = 'T1 Managed (did:web)'
+
+            nostr_pubkey_hex = normalize_nostr_pubkey_hex(getattr(request.user, 'nostr_pubkey_hex', '')) or ''
+            raw_derivation_level = getattr(request.user, 'derivation_level', None)
+            derivation_level = (
+                raw_derivation_level
+                if (
+                    isinstance(raw_derivation_level, int)
+                    and not isinstance(raw_derivation_level, bool)
+                    and raw_derivation_level in VALID_DERIVATION_LEVELS
+                )
+                else None
+            )
+
             context = {
                 'next_url': DEFAULT_NEXT_URL,
                 'user_did': request.user.custodial_did,
                 'custodial_did': request.user.custodial_did,
                 'primary_email': request.user.email,
-                'account_tier': getattr(request.user, 'account_tier', 'managed_free'),
+                'account_tier': account_tier,
+                'is_sovereign': is_sovereign,
+                'custody_tier_label': custody_tier_label,
+                'nostr_pubkey_hex': nostr_pubkey_hex,
+                'derivation_level': derivation_level,
                 'email_verified': getattr(request.user, 'email_verified', False),
                 'email_verified_at': getattr(request.user, 'email_verified_at', None),
                 'linked_emails': linked_emails,

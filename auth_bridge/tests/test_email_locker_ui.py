@@ -259,3 +259,68 @@ class EmailLockerUITest(TestCase):
         self.assertIn('target="_blank" rel="noopener noreferrer"', content)
         self.assertIn("open-download-modal", content)
         self.assertIn("open-mobile-download-modal", content)
+
+    def test_login_page_uses_rfc007_custody_tier_labels(self) -> None:
+        response = self.client.get(reverse("auth_bridge:login"))
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode("utf-8")
+
+        self.assertIn("Account, OIDC Identity &amp; Verified Emails", content)
+        self.assertIn("T3 Desktop Sovereign", content)
+        self.assertIn("T2 Mobile Sovereign", content)
+        self.assertIn("T1 Managed (did:web)", content)
+        for forbidden in (
+            "Level 1 Managed",
+            "Level 2 Sovereign",
+            "Central Vault",
+            "Identity Vault",
+            "Full Sovereignty",
+            "Community Self-Signing",
+            "Managed Convenience",
+        ):
+            self.assertNotIn(forbidden, content)
+
+    def test_dashboard_displays_t1_managed_and_sovereign_rfc007_status(self) -> None:
+        self.client.force_login(self.other_user)
+        managed_resp = self.client.get(reverse("auth_bridge:login"))
+        self.assertEqual(managed_resp.status_code, 200)
+        managed_html = managed_resp.content.decode("utf-8")
+        self.assertIn("Account, OIDC Identity &amp; Verified Emails", managed_html)
+        self.assertIn("T1 Managed (did:web)", managed_html)
+        self.assertNotIn("MANAGED FREE", managed_html)
+        self.assertNotIn("Vault key material", managed_html)
+        self.assertNotIn('id="account-identity-status"', managed_html)
+
+        sample_pubkey = "a" * 64
+        sovereign_user = User.objects.create_user(
+            email="rfc007_sovereign@iyou.me",
+            custodial_did="did:key:z6MkRfc007DashboardStatus",
+            account_tier="sovereign",
+            is_sovereign=True,
+            derivation_level=1,
+            nostr_pubkey_hex=sample_pubkey,
+        )
+        self.client.force_login(sovereign_user)
+        session = self.client.session
+        session["auth_method"] = "did:websocket"
+        session.save()
+
+        desktop_resp = self.client.get(reverse("auth_bridge:login"))
+        self.assertEqual(desktop_resp.status_code, 200)
+        desktop_html = desktop_resp.content.decode("utf-8")
+        self.assertEqual(desktop_resp.context["custody_tier_label"], "T3 Desktop Sovereign")
+        self.assertIn("T3 DESKTOP SOVEREIGN", desktop_html)
+        self.assertIn('id="account-identity-status"', desktop_html)
+        self.assertIn("Sovereign · L1", desktop_html)
+        self.assertIn("Nostr linked", desktop_html)
+        self.assertIn("aaaaaaaa…aaaaaa", desktop_html)
+        self.assertNotIn("Vault key material", desktop_html)
+
+        session = self.client.session
+        session["auth_method"] = "did:oob_qr"
+        session.save()
+        mobile_resp = self.client.get(reverse("auth_bridge:login"))
+        self.assertEqual(mobile_resp.status_code, 200)
+        mobile_html = mobile_resp.content.decode("utf-8")
+        self.assertEqual(mobile_resp.context["custody_tier_label"], "T2 Mobile Sovereign")
+        self.assertIn("T2 MOBILE SOVEREIGN", mobile_html)
