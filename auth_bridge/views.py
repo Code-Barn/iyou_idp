@@ -611,6 +611,8 @@ def verify_signature(request):
         data = json.loads(request.body)
         vp_json = data.get('verifiable_presentation', None)
         challenge = data.get('challenge', '')
+        if isinstance(challenge, str):
+            challenge = challenge.strip().lower()
         next_url = data.get('next_url', DEFAULT_NEXT_URL)
 
         if not vp_json or not challenge:
@@ -667,7 +669,11 @@ def verify_signature(request):
 
             # Challenge nonce check - strictly match caller's challenge without allowing empty nonce
             proof_challenge = proof.get("challenge")
+            if isinstance(proof_challenge, str):
+                proof_challenge = proof_challenge.strip().lower()
             vp_challenge = vp_json.get("challenge")
+            if isinstance(vp_challenge, str):
+                vp_challenge = vp_challenge.strip().lower()
             if proof_challenge and proof_challenge != challenge:
                 return JsonResponse({"error": "Challenge nonce mismatch"}, status=401)
             if vp_challenge and vp_challenge != challenge:
@@ -947,6 +953,8 @@ def mobile_verify_signature(request):
         body = json.loads(request.body)
         vp_json = body.get('verifiable_presentation')
         challenge = body.get('challenge')
+        if isinstance(challenge, str):
+            challenge = challenge.strip().lower()
 
         if not vp_json or not challenge:
             return JsonResponse(
@@ -989,7 +997,11 @@ def mobile_verify_signature(request):
 
             # Challenge nonce check - strictly match caller's challenge without allowing empty nonce
             proof_challenge = proof.get("challenge")
+            if isinstance(proof_challenge, str):
+                proof_challenge = proof_challenge.strip().lower()
             vp_challenge = vp_json.get("challenge")
+            if isinstance(vp_challenge, str):
+                vp_challenge = vp_challenge.strip().lower()
             if proof_challenge and proof_challenge != challenge:
                 return JsonResponse({"error": "Challenge nonce mismatch"}, status=401)
             if vp_challenge and vp_challenge != challenge:
@@ -1125,6 +1137,8 @@ def check_challenge_status(request, challenge_id):
     calls ``django.contrib.auth.login()``, generates an OIDC redirect, and
     returns the redirect URL to the browser.
     """
+    if isinstance(challenge_id, str):
+        challenge_id = challenge_id.strip().lower()
     cached_raw = cache.get(challenge_id)
     if cached_raw is None:
         return JsonResponse({'error': 'Challenge not found or expired'}, status=404)
