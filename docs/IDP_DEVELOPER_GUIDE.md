@@ -667,6 +667,12 @@ calls must echo `ceremony_id` alongside the standard WebAuthn JSON response
 5. On success `sign_count` and `last_used_at` are updated and the session is
    established via the DID backend.
 
+**Login UI placement (`70376c9`):** the authenticate ceremony is triggered
+from the card-bottom **Sign in with Passkey** button in `login.html` (below
+the tab panes, visible on every tier), not from `_tab_managed.html`.
+`auth_bridge/static/auth_bridge/js/passkeys.js` is enrolment-only and is
+loaded solely by the authenticated dashboard.
+
 ### 9. Identity Graduation Protocol
 
 Identity Graduation transitions a Level 1 Managed account to Level 2/3
@@ -823,6 +829,16 @@ authentication tier.  Tab switching is instant (client-side JS class toggling)
 and never triggers a page reload.  A `?tab=<name>` query parameter or URL hash
 persists the active tab across redirects.
 
+**Device-aware default tab (`70376c9`):** when no explicit `?tab=` is present,
+`LoginPageView.get()` computes `active_tab` server-side from
+`HTTP_SEC_CH_UA_MOBILE == "?1"` or mobile UA tokens (`Android`, `iPhone`,
+`iPad`, `iPod`, `Mobile`) — `community` on mobile devices, `desktop`
+otherwise — and passes it to `login.html`. `initTabs()` precedence is:
+recognised explicit `?tab=`/`#hash` (`managed`/`2` → 2, `community`/`1` → 1,
+`desktop`/`0` → 0) > server default (`community` → 1, else 0). Error
+redirects that carry `?tab=managed` (e.g. deprecated `managed_login`) are
+therefore never overridden by device detection.
+
 ### Tab 0 — Full Sovereignty (Challenge-Response Cycle)
 
 1. User clicks "Request Challenge" → `POST /auth/challenge/`
@@ -879,8 +895,14 @@ persists the active tab across redirects.
 - **Passkeys (WebAuthn)** — the server-side ceremonies are now **live** (see
   [§8 Passkey Authentication](#8-passkey-authentication-webauthn)):
   registration binds a credential to the account, assertion completes a
-  fully passwordless login via `DIDAuthBackend`. Login-page button wiring
-  for Tab 2 remains tracked on the roadmap.
+  fully passwordless login via `DIDAuthBackend`. Since `70376c9` the
+  **Sign in with Passkey** button (`#passkey-auth-btn` / `#passkey-notice`)
+  lives at the bottom of the login card in `login.html` — below all three
+  tab panes, outside `_tab_managed.html` — so any tier (Sovereign `did:key`
+  or Managed `did:web`) can use whichever enrolled passkey it holds. The
+  inline `initPasskeyAuth` IIFE drives
+  `navigator.credentials.get()` → `/auth/passkeys/authenticate/begin/` →
+  `/auth/passkeys/authenticate/complete/` unchanged.
 
 ### Satellite-App Redirect Safety [L378-396]
 
@@ -1111,10 +1133,20 @@ All registered URL patterns (as seen by `django.urls`):
 ### Sovereign Airlock & Beta Waitlist
 
 Pre-launch, the IdP is closed by default. `SYSTEM_GATE_ENABLED` (env, default
-`True`) puts every auth ingress behind the **Sovereign Airlock**. Any DID that
-is not the `ADMIN_DID`, not present in `BETA_ACCESS_ALLOWLIST`, and not
-carrying `request.session["beta_access"]` receives HTTP **403** — the
-`beta_gate.html` screen — instead of proceeding.
+`True`) is the deployment ceiling for the **Sovereign Airlock**: `False`
+forces every tier open; `True` delegates to the per-tier `AirlockSettings`
+singleton (migration `0017`, `94829ca`) — `sovereign_gate_enabled` /
+`managed_gate_enabled`, editable live at
+`/admin/auth_bridge/airlocksettings/` and cached in Redis under
+`airlock:settings:v1` with a 30s TTL (`_airlock_toggles()` in
+`auth_bridge/views.py`; a `DatabaseError` fails closed to both tiers gated).
+Any DID that is not the `ADMIN_DID`, not present in `BETA_ACCESS_ALLOWLIST`,
+and not carrying `request.session["beta_access"]` receives HTTP **403** —
+the `beta_gate.html` screen — instead of proceeding. Tier resolution uses
+the `User` where the caller has one (`is_sovereign` / `account_tier`), else
+the DID prefix (`did:key:` → Sovereign, `did:web:` → Managed). Email-OTP
+verification no longer stamps `beta_access` unconditionally: it stamps only
+when the managed gate passes for that user.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -1123,12 +1155,35 @@ carrying `request.session["beta_access"]` receives HTTP **403** — the
 | GET, POST | `/airlock/` | Canonical invite landing published in `iyou_home` QR codes as `?invite=<base64url_token>`; same view as `/gate/redeem/`, but a bare visit renders the form with no error and success defaults to `/` (`airlock`, registered at the top level in `config/urls.py`) |
 | GET | `/auth/airlock/sponsor/` | One-shot, session-only read of the sponsoring DID held by a redeemed invite; HTTP 401 without a redeemed or logged-in session (`airlock_sponsor`) |
 
-Enforcement lives in `_did_passes_gate(request, did)` → `_gate_response()` /
-`_render_beta_gate()` (`auth_bridge/views.py`) and is applied on
-`verify_signature`, `mobile_verify_signature`, `check_challenge_status`,
-`managed_login`, the OAuth/passkey flows, and the OIDC front-channel
-`SovereignAuthorizeView`. `SYSTEM_GATE_ENABLED` is injected into all templates
-by `config.context_processors.global_settings`.
+Enforcement lives in `_did_passes_gate(request, did, user=None)` →
+`_gate_response()` / `_render_beta_gate()` (`auth_bridge/views.py`) and is
+applied on `verify_signature`, `check_challenge_status` (the polling login
+that completes `mobile_verify_signature`), email-OTP verification, the
+OAuth/passkey flows, and the OIDC front-channel `SovereignAuthorizeView`.
+`SYSTEM_GATE_ENABLED`, `SOVEREIGN_GATE_ENABLED`, and `MANAGED_GATE_ENABLED`
+are injected into all templates by `config.context_processors.global_settings`.
+
+### Pre-Beta Rate Limiting (`auth_bridge/throttles.py`, `94829ca`)
+
+Public auth endpoints are throttled on the atomic
+`ResilientCache.claim_unit()` counter (no third-party rate-limit dependency).
+Over-limit requests receive `429 {"error": "rate_limited"}` before any cache
+write, cryptographic verification, or `send_mail()`:
+
+| Scope | Limit | Where |
+|:---|:---|:---|
+| `challenge_ip` | 20/min/IP | `ChallengeView.post` (`POST /auth/challenge/`) |
+| `vp_verify_ip` / `vp_verify_ch` | 10/min/IP, 5/min/challenge | `verify_signature`, `mobile_verify_signature` |
+| `email_challenge_addr_5m` / `_addr_day` / `_ip_hr` | 3/300s + 10/day per address, 20/hr/IP | `ChallengeEmailView.post` |
+| `airlock_redeem_ip` | 20/min/IP | `redeem_beta_invite` (submissions only) |
+| `passkey_begin_ip` / `admin_login_ip` | 20/min/IP, 10/min/IP | passkey authenticate begin, admin DID login |
+| `locker_email_5m` / `locker_user_hr` | 3/300s per (user, email), 20/hr/user | email-locker OTP senders |
+
+OTP verification (login + email locker) counts failures per identifier via
+`record_otp_failure()` and deletes the active OTP at 5 failures within its
+300s TTL. Client IP comes from `REMOTE_ADDR`, or from the first
+`X-Forwarded-For` hop when `IDP_TRUST_X_FORWARDED_FOR=true` (required behind
+Traefik/Nginx; see `docs/OPERATOR_GUIDE.md` §2.1).
 
 ### RFC-002 Invite Capability Tokens
 
@@ -1801,7 +1856,9 @@ in `INSTALLED_APPS`.
 - ✅ **Sovereign `did:key:` posture promotion** — `evaluate_sovereign_admin_posture`
   plus migration `0014_did_key_rows_to_sovereign` (2026-11-18)
 - ✅ **OIDC `prompt=login` forced re-authentication** — strips `prompt=login`, logs out active sessions, and routes through `/auth/login/` on both `GET` and `POST` (`596533e`, 2026-11-19)
-- ✅ **Passkey Tab 2 login UI** — discoverable WebAuthn ceremony wired in `_tab_managed.html` with OIDC continuity (`213d6a7`, 2026-11-19)
+- ✅ **Passkey Tab 2 login UI** — discoverable WebAuthn ceremony wired with OIDC continuity (`213d6a7`, 2026-11-19); relocated to the tier-agnostic card-bottom button in `login.html` (`70376c9`, 2026-12-12)
+- ✅ **Device-aware default login tab** — `LoginPageView` `active_tab` from Sec-CH-UA-Mobile/UA tokens, explicit `?tab=`/hash always wins (`70376c9`, 2026-12-12)
+- ✅ **Hybrid Airlock + pre-beta rate limiting** — per-tier `AirlockSettings` (migration `0017`) under the `SYSTEM_GATE_ENABLED` ceiling, Redis-cached 30s; `auth_bridge/throttles.py` 429 throttles + OTP lockout (`94829ca`, 2026-12-12)
 
 ### Long-term Goals [L685-694]
 

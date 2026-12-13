@@ -298,7 +298,7 @@ USE_TZ = True
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 STATICFILES_DIRS = [
-    BASE_DIR / "static",
+    directory for directory in [BASE_DIR / "static"] if directory.exists()
 ]
 STORAGES = {
     "staticfiles": {

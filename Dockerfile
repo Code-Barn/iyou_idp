@@ -100,6 +100,8 @@ COPY --from=builder /app/pyproject.toml /app/pyproject.toml
 COPY --from=builder /app/_crypto_dist/_crypto*.so /app/src/iyou_idp/
 COPY --from=builder /app/src/iyou_idp/__init__.py /app/src/iyou_idp/__init__.py
 
+RUN mkdir -p /app/static
+
 # Copy and secure the entrypoint
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod 755 /docker-entrypoint.sh

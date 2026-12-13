@@ -75,6 +75,11 @@
                         <span class="text-gray-400 shrink-0 whitespace-nowrap">Root DID:</span>
                         <span class="min-w-0 break-all">{{ custodial_did }}</span>
                     </p>
+                    {% if account_tier == 'sovereign' or user.is_sovereign %}
+                    <p id="sovereign-backup-roadsign" class="mt-2 text-xs text-gray-500">
+                        Zero-custody reminder: iyou.me never stores your private keys. Keep an encrypted .iyoubackup or paper seed phrase in iyou_home or iyou_mobile so you never lose access if a device is wiped.
+                    </p>
+                    {% endif %}
                     {% if derivation_level or nostr_pubkey_hex %}
                     <div id="account-identity-status" class="mt-2 flex items-center flex-wrap gap-2 text-xs">
                         {% if derivation_level %}

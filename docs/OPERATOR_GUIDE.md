@@ -88,7 +88,8 @@ All node configuration is controlled via environment variables. In accordance wi
 | `IDP_OPERATOR_NAME` | `str` | `""` | Optional | Human-readable name of the entity operating the node (e.g., "Pacific Mesh Collective"). |
 | `IDP_OPERATOR_CONTACT` | `str` | `""` | Optional | Public security or support contact (e.g. `mailto:ops@hub.community.org`). |
 | `ADMIN_DID` | `str` | `did:key:z6Mku...` | **MANDATORY** | Master sovereign administrator DID (`did:key:...`). Auto-elevated to staff and superuser upon login. |
-| `SYSTEM_GATE_ENABLED` | `bool` | `True` | Recommended `True` | Pre-launch Airlock gate. Blocks unverified public signups unless they possess a valid invite token or allowlist entry. |
+| `SYSTEM_GATE_ENABLED` | `bool` | `True` | Recommended `True` | Deployment ceiling for the pre-launch Airlock. `False` forces every tier open; `True` delegates per-tier gating to `AirlockSettings` (see §2.3). |
+| `IDP_TRUST_X_FORWARDED_FOR` | `bool` | `False` | **MANDATORY behind a proxy** | When `true`, per-IP rate limits in `auth_bridge/throttles.py` use the first `X-Forwarded-For` hop. Required behind Traefik/Nginx so limits do not collapse all users into the ingress IP. Only enable when the ingress overwrites client-supplied forwarding headers. |
 | `IDP_ALLOW_EMERGENCY_BYPASS` | `bool` | `False` | **MUST BE `False`** | Critical security switch (`SEC-001`). When `False`, unsigned challenge nonce logins are completely blocked. |
 | `DATABASE_URL` | `str` | `sqlite:///db.sqlite3` | **PostgreSQL** | Database connection string (e.g. `postgres://user:pass@db:5432/iyou_idp`). |
 | `REDIS_URL` | `str` | `redis://...:6379/1` | **MANDATORY** | Connection string for Redis cache and token state. |
@@ -117,6 +118,35 @@ The check verifies:
 - `IDP_ALLOW_EMERGENCY_BYPASS` is `False`.
 
 If any check fails, the process exits with an error code and startup is halted.
+
+### 2.3 Hybrid Airlock Control (`AirlockSettings`)
+
+The airlock is a two-level switch:
+
+1. **Deployment ceiling (env, restart required):** `SYSTEM_GATE_ENABLED=False` forces the
+   gate fully open for every tier, regardless of the database. `True` (the default) hands
+   control to the per-tier toggles below.
+2. **Per-tier toggles (live, no restart):** the singleton `AirlockSettings` model
+   (migration `0017_airlocksettings`) carries `sovereign_gate_enabled` and
+   `managed_gate_enabled`, editable by staff at
+   `/admin/auth_bridge/airlocksettings/`. Saving in Admin stamps `updated_by` and deletes
+   the Redis key `airlock:settings:v1`; the running pods reload it within the 30-second
+   cache TTL, so tiers can be opened or closed without restarting pods.
+
+`tier` resolution in `_did_passes_gate` uses the authenticated `User` where available
+(`is_sovereign` / `account_tier`) and otherwise the DID prefix (`did:key:` → Sovereign,
+`did:web:` → Managed). `ADMIN_DID`, `BETA_ACCESS_ALLOWLIST`, and a redeemed
+`session["beta_access"]` remain tier-independent passes in all modes. If the settings row
+cannot be loaded (`DatabaseError`), the gate fails closed to both tiers gated while the
+env ceiling is on.
+
+**Open Sovereign first.** Sovereign authentication (challenge/VP signing, passkeys)
+sends no email, so `sovereign_gate_enabled=False` widens access with zero SMTP cost.
+Managed sign-up, by contrast, provisions every new user through the email-OTP sender,
+which today rides consumer iCloud SMTP (`smtp.mail.me.com`) with low daily sending
+limits and reputation risk. Keep `managed_gate_enabled=True` until the Tier 1 sender is
+cut over to a dedicated transactional relay (see §5), even though the per-address and
+per-IP throttles in `auth_bridge/throttles.py` cap the blast radius.
 
 ---
 
@@ -149,6 +179,8 @@ PostgreSQL stores core administrative configurations, public OIDC client registr
 - RFC-002 capability token quota tracking (`airlock:nonce:{nonce}:uses`).
 - Single-use challenge consumption (`challenge_used:{challenge}`).
 - Cross-account merge OTPs and email verification tokens.
+- Per-tier airlock toggles (`airlock:settings:v1`, 30s TTL).
+- Pre-beta rate-limit counters (`rl:{scope}:{digest}`, see `auth_bridge/throttles.py`).
 
 > [!CRITICAL]
 > If Redis restarts with ephemeral, unpersisted storage, consumed invite tokens and used authentication challenges could theoretically be replayed, and active quotas reset.
@@ -276,7 +308,68 @@ As an independent node operator, you are a data controller or data processor und
 
 ---
 
-## 5. Operations Checklist
+## 5. Architecture Trade-offs & Operator Roadsigns
+
+These are standing operator decisions, not code features. Revisit each before the
+corresponding launch step.
+
+### 5.1 Transactional SMTP relay before public Tier 1 sign-up
+
+The Tier 1 email-OTP sender ships against consumer iCloud SMTP
+(`smtp.mail.me.com`, `EMAIL_HOST`). Consumer mail has low daily sending quotas,
+aggressive throttling, and no delivery telemetry, and the OTP endpoints are
+unauthenticated by design (proof-of-control *is* the credential), so a public
+launch would let strangers burn the quota or mail-bomb arbitrary addresses.
+`auth_bridge/throttles.py` caps per-address (3/300s, 10/day) and per-IP
+(20/hour) volume, but caps are mitigation, not capacity. **Roadsign:** cut
+`EMAIL_HOST`/`EMAIL_HOST_USER` over to a dedicated transactional relay with
+SPF/DKIM/DMARC alignment, bounce/complaint webhooks, and a real daily quota
+before setting `managed_gate_enabled=False`. Sovereign opening does not wait
+on this (no mail is sent).
+
+### 5.2 Redis AOF persistence is load-bearing for multi-worker budgets
+
+RFC-002 invite use-budgets and the throttle counters are incremented with the
+atomic `ResilientCache.claim_unit()` (`auth_bridge/resilient_cache.py`).
+That atomicity only holds across workers when every pod shares **one** Redis
+primary with AOF persistence enabled (`appendonly yes`, see §3.2) and a
+non-evicting policy for auth state. If Redis is down, `ResilientCache` falls
+back to a per-process in-memory cache: counters silently split per worker,
+invite budgets can over-admit, and throttles weaken to per-pod limits.
+**Roadsign:** never run multiple workers against per-pod or ephemeral Redis;
+alert on fallback log lines (`Primary cache unavailable for atomic op`) and on
+AOF rewrite failures.
+
+### 5.3 deSEC DNSSEC + dual blind-TCP WireGuard edge bridges for the apex
+
+The apex (`iyou.me` and satellite subdomains) is a single DNS name and a
+single ingress path — a useful simplification until it is a single point of
+failure. The target edge pattern is: DNSSEC-signed apex records (deSEC or
+equivalent secondary DNS) plus **two blind-TCP WireGuard edge bridges** in
+front of the IdP ingress. “Blind” bridges forward TCP without terminating
+TLS or holding application keys, so either bridge can carry apex traffic
+while the other is down or being replaced, and bridge compromise yields no
+plaintext. **Roadsign:** adopt before marketing the apex as highly available;
+test bridge failover (certificates, `X-Forwarded-For` trust with
+`IDP_TRUST_X_FORWARDED_FOR`, and health checks) as a drill, not a hope.
+
+### 5.4 Non-custodial key-recovery boundaries
+
+Sovereign (`did:key`) private keys exist only in `iyou_home` /
+`iyou_mobile` enclaves. The IdP **cannot** recover, reset, or rotate them,
+and support cannot either — loss of the device plus loss of the encrypted
+`.iyoubackup`/paper seed phrase is permanent loss of the sovereign identity.
+The dashboard therefore carries a permanent zero-custody roadsign for
+sovereign users. Managed (`did:web`) accounts are the recovery path by
+design: email/OAuth proof-of-control re-provisions access to the
+IdP-custodied identity (Vault-seeded keys, §3.3), and a sovereign user can
+later claim/merge that managed account. **Roadsign:** keep this boundary in
+support scripts verbatim — never promise sovereign recovery the system
+cryptographically cannot provide.
+
+---
+
+## 6. Operations Checklist
 
 ```
 [ ] IDP_DEBUG set to False
@@ -287,6 +380,8 @@ As an independent node operator, you are a data controller or data processor und
 [ ] PostgreSQL configured and reachable via DATABASE_URL
 [ ] Redis persistence confirmed (appendonly yes) via REDIS_URL
 [ ] Reverse proxy forwards Host, X-Forwarded-Proto (https), and X-Forwarded-For
+[ ] IDP_TRUST_X_FORWARDED_FOR=true behind the proxy (ingress overwrites client XFF)
+[ ] AirlockSettings reviewed at /admin/auth_bridge/airlocksettings/ (Sovereign opened before Managed)
 [ ] RSA key generated via python manage.py creatersakey
 [ ] System deploy check passes: uv run python manage.py check --deploy
 [ ] Public PKCE satellite clients registered

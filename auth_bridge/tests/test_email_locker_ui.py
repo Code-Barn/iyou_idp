@@ -324,3 +324,21 @@ class EmailLockerUITest(TestCase):
         mobile_html = mobile_resp.content.decode("utf-8")
         self.assertEqual(mobile_resp.context["custody_tier_label"], "T2 Mobile Sovereign")
         self.assertIn("T2 MOBILE SOVEREIGN", mobile_html)
+
+    def test_dashboard_shows_sovereign_backup_roadsign_only_for_sovereign_users(self) -> None:
+        roadsign = (
+            "Zero-custody reminder: iyou.me never stores your private keys. "
+            "Keep an encrypted .iyoubackup or paper seed phrase in iyou_home or iyou_mobile "
+            "so you never lose access if a device is wiped."
+        )
+        self.client.force_login(self.other_user)
+        managed_resp = self.client.get(reverse("auth_bridge:login"))
+        self.assertEqual(managed_resp.status_code, 200)
+        self.assertNotContains(managed_resp, roadsign)
+        self.assertNotContains(managed_resp, 'id="sovereign-backup-roadsign"')
+
+        self.client.force_login(self.user)
+        sovereign_resp = self.client.get(reverse("auth_bridge:login"))
+        self.assertEqual(sovereign_resp.status_code, 200)
+        self.assertContains(sovereign_resp, roadsign)
+        self.assertContains(sovereign_resp, 'id="sovereign-backup-roadsign"')
