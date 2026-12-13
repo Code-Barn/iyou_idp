@@ -78,6 +78,7 @@ def _pkce_challenge(verifier: str) -> str:
 )
 class OnboardingRedirectTests(TestCase):
     def setUp(self) -> None:
+        cache.clear()
         self.client = Client()
         code_type, _ = ResponseType.objects.get_or_create(value="code")
         self.oidc_client = OIDCClient.objects.create(

@@ -61,6 +61,7 @@ def _sign(obj: dict[str, Any], private_key: ed25519.Ed25519PrivateKey) -> dict[s
 @override_settings(SYSTEM_GATE_ENABLED=False)
 class SovereignAuthDecouplingTest(TestCase):
     def setUp(self) -> None:
+        cache.clear()
         self.client = Client()
         self.private_key = ed25519.Ed25519PrivateKey.generate()
         pub_bytes = self.private_key.public_key().public_bytes(
@@ -280,6 +281,7 @@ class SovereignAuthDecouplingTest(TestCase):
 @override_settings(SYSTEM_GATE_ENABLED=False, BETA_INVITE_KEYS=["fresh-sovereign-invite"])
 class FreshDidKeySovereignProvisioningTest(TestCase):
     def setUp(self) -> None:
+        cache.clear()
         self.client = Client()
         self.private_key = ed25519.Ed25519PrivateKey.generate()
         self.did = _make_did(
@@ -379,6 +381,7 @@ class FreshDidKeySovereignProvisioningTest(TestCase):
 @override_settings(SYSTEM_GATE_ENABLED=False)
 class PromptNoneAuthorizeTest(TestCase):
     def setUp(self) -> None:
+        cache.clear()
         self.client = Client()
         rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         pem = rsa_priv.private_bytes(
@@ -969,6 +972,9 @@ class SEC008AuthorizeHardeningTests(TestCase):
 
 @override_settings(SYSTEM_GATE_ENABLED=False)
 class SEC003JCSParityTests(TestCase):
+    def setUp(self) -> None:
+        cache.clear()
+
     def test_jcs_formatting_utf8_utf16_sort_and_numbers(self) -> None:
         from auth_bridge.jcs import canonicalize_jcs
 

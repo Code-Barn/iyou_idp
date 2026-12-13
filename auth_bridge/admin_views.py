@@ -24,6 +24,7 @@ from auth_bridge.views import cache
 from django.http import JsonResponse
 from auth_bridge.models import User
 from auth_bridge.backend import evaluate_sovereign_admin_posture
+from auth_bridge.throttles import _client_ip, rate_limited_response, throttle_exceeded
 import uuid
 import json
 
@@ -33,7 +34,8 @@ def custom_admin_login(request):
     Custom admin login page that uses DID challenge-response flow.
     """
     if request.method == 'POST':
-        # Handle challenge request
+        if throttle_exceeded(request, "admin_login_ip", 10, 60, _client_ip(request)):
+            return rate_limited_response(60)
         challenge_uuid = str(uuid.uuid4())
         cache.set(challenge_uuid, 'admin_login', timeout=60)
 

@@ -38,6 +38,7 @@ from oidc_provider.models import RSAKey
 
 from .models import FederatedIdentity, LinkedEmail, PasskeyCredential, SovereignInfrastructureLease
 from .resilient_cache import cache
+from .throttles import rate_limited_response, record_otp_failure, throttle_exceeded
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -129,6 +130,11 @@ class ChallengeLinkEmailView(View):
         label = raw_label.strip().lower() if isinstance(raw_label, str) else "personal"
         if label not in VALID_LABELS:
             label = "personal"
+
+        if throttle_exceeded(request, "locker_email_5m", 3, 300, str(request.user.id), email) or throttle_exceeded(
+            request, "locker_user_hr", 20, 3600, str(request.user.id)
+        ):
+            return rate_limited_response(300)
 
         target_user = User.objects.filter(email=email).first()
         if target_user is not None:
@@ -287,6 +293,7 @@ class ConfirmAccountMergeView(View):
 
         expected_otp = str(cached.get("otp", ""))
         if not hmac.compare_digest(otp, expected_otp):
+            record_otp_failure("locker_merge_fails", email, f"account_merge_otp:{email}")
             return JsonResponse(
                 {"error": "invalid_otp", "error_description": "Invalid consolidation code."},
                 status=400,
@@ -403,6 +410,7 @@ class VerifyLinkEmailView(View):
 
         expected_otp = str(cached.get("otp", ""))
         if not hmac.compare_digest(otp, expected_otp):
+            record_otp_failure("locker_link_fails", email, f"email_link_otp:{email}")
             return JsonResponse({"error": "invalid_otp", "error_description": "Invalid verification code."}, status=400)
 
         cache.delete(f"email_link_otp:{email}")
@@ -569,6 +577,11 @@ class ClaimPrimaryEmailChallengeView(View):
         except ValidationError:
             return JsonResponse({"error": "invalid_email", "error_description": "Invalid email address format."}, status=400)
 
+        if throttle_exceeded(request, "locker_email_5m", 3, 300, str(request.user.id), email) or throttle_exceeded(
+            request, "locker_user_hr", 20, 3600, str(request.user.id)
+        ):
+            return rate_limited_response(300)
+
         target_user = User.objects.filter(email=email).first()
         linked_match = LinkedEmail.objects.select_related("user").filter(email=email).first()
         source_user = target_user or (linked_match.user if linked_match else None)
@@ -706,6 +719,7 @@ class VerifyPrimaryEmailView(View):
                     status=403,
                 )
             if not hmac.compare_digest(otp, str(cached.get("otp", ""))):
+                record_otp_failure("primary_merge_fails", email, f"primary_merge_otp:{email}")
                 return JsonResponse({"error": "invalid_otp", "error_description": "Invalid consolidation code."}, status=400)
 
             source_user_id = cached.get("source_user_id")
@@ -834,6 +848,7 @@ class VerifyPrimaryEmailView(View):
             )
 
         if not hmac.compare_digest(otp, str(cached.get("otp", ""))):
+            record_otp_failure("primary_fails", email, f"email_primary_otp:{email}")
             return JsonResponse({"error": "invalid_otp", "error_description": "Invalid verification code."}, status=400)
 
         cache.delete(f"email_primary_otp:{email}")

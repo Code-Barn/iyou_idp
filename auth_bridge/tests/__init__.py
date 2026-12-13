@@ -216,6 +216,7 @@ class OIDCAuthorizeFlowTest(TestCase):
     """End-to-end: DID login → OIDC authorize → code exchange."""
 
     def setUp(self):
+        cache.clear()
         self.client = Client()
         self.private_key = ed25519.Ed25519PrivateKey.generate()
         pub_bytes = self.private_key.public_key().public_bytes(
@@ -538,6 +539,7 @@ class EmergencyBypassLockdownTest(TestCase):
     """SEC-001: Tier 3 nonce fallback requires explicit ALLOW_EMERGENCY_BYPASS opt-in."""
 
     def setUp(self):
+        cache.clear()
         self.client = Client()
         self.private_key = ed25519.Ed25519PrivateKey.generate()
         pub_bytes = self.private_key.public_key().public_bytes(

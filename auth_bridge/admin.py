@@ -22,6 +22,7 @@ from django.http import HttpRequest
 from oidc_provider.models import Client
 
 from auth_bridge.models import (
+    AirlockSettings,
     FederatedIdentity,
     IssuedCredential,
     LinkedEmail,
@@ -29,6 +30,7 @@ from auth_bridge.models import (
     SovereignInfrastructureLease,
     User,
 )
+from auth_bridge.resilient_cache import cache
 
 
 class HardenedClientForm(ModelForm):
@@ -145,6 +147,23 @@ class FederatedIdentityAdmin(SovereignModelAdmin):
 
     def has_add_permission(self, request: HttpRequest) -> bool:
         return False
+
+
+@admin.register(AirlockSettings)
+class AirlockSettingsAdmin(SovereignModelAdmin):
+    readonly_fields = ("updated_at", "updated_by")
+    list_display = ("sovereign_gate_enabled", "managed_gate_enabled", "updated_at", "updated_by")
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        return not AirlockSettings.objects.exists()
+
+    def has_delete_permission(self, request: HttpRequest, obj: Any = None) -> bool:
+        return False
+
+    def save_model(self, request: HttpRequest, obj: Any, form: Any, change: bool) -> None:
+        obj.updated_by = request.user
+        super().save_model(request, obj, form, change)
+        cache.delete("airlock:settings:v1")
 
 
 @admin.register(SovereignInfrastructureLease)

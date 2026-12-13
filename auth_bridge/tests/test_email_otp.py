@@ -30,7 +30,7 @@ from django.core.management import CommandError, call_command
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
-from auth_bridge.models import User
+from auth_bridge.models import AirlockSettings, User
 from auth_bridge.resilient_cache import cache
 
 CHALLENGE_URL = reverse("auth_bridge:email_challenge")
@@ -290,8 +290,36 @@ class EmailOtpEngineTests(TestCase):
         self.assertTrue(User.objects.filter(email=email, email_verified=True).exists())
 
     @override_settings(SYSTEM_GATE_ENABLED=True, ADMIN_DID="did:key:unrelated-admin")
-    def test_brand_new_email_otp_succeeds_with_system_gate_enabled(self) -> None:
+    def test_brand_new_email_otp_gated_when_managed_gate_enabled(self) -> None:
         email = "brand_new_gated_user@example.com"
+        challenge_resp = self.client.post(
+            CHALLENGE_URL,
+            json.dumps({"email": email, "next_url": "/dashboard/"}),
+            content_type="application/json",
+        )
+        self.assertEqual(challenge_resp.status_code, 200)
+
+        cached_raw = cache.get(f"email_otp:{email}")
+        cached = json.loads(cached_raw) if isinstance(cached_raw, str) else cached_raw
+        otp = cached["otp"]
+
+        verify_resp = self.client.post(
+            VERIFY_URL,
+            json.dumps({"email": email, "otp": otp}),
+            content_type="application/json",
+        )
+        self.assertEqual(verify_resp.status_code, 403)
+        data = verify_resp.json()
+        self.assertFalse(data.get("success", True))
+        self.assertEqual(data.get("error"), "beta_gate_required")
+        self.assertIsNone(self.client.session.get("beta_access"))
+        self.assertIsNone(self.client.session.get("_auth_user_id"))
+
+    @override_settings(SYSTEM_GATE_ENABLED=True, ADMIN_DID="did:key:unrelated-admin")
+    def test_brand_new_email_otp_succeeds_when_managed_gate_open(self) -> None:
+        AirlockSettings.objects.create(sovereign_gate_enabled=True, managed_gate_enabled=False)
+        cache.clear()
+        email = "brand_new_open_user@example.com"
         challenge_resp = self.client.post(
             CHALLENGE_URL,
             json.dumps({"email": email, "next_url": "/dashboard/"}),

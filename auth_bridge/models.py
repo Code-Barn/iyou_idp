@@ -296,3 +296,33 @@ class LinkedEmail(models.Model):
 
     def __str__(self) -> str:
         return f"{self.email} ({self.label}) -> {self.user}"
+
+
+class AirlockSettings(models.Model):
+    sovereign_gate_enabled = models.BooleanField(
+        default=True,
+        help_text="Require invite/allowlist for Sovereign (did:key) authentication when SYSTEM_GATE_ENABLED=True.",
+    )
+    managed_gate_enabled = models.BooleanField(
+        default=True,
+        help_text="Require invite/allowlist for Managed (did:web) authentication when SYSTEM_GATE_ENABLED=True.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    class Meta:
+        verbose_name = "Airlock Settings"
+        verbose_name_plural = "Airlock Settings"
+
+    def __str__(self) -> str:
+        return "Airlock Settings"

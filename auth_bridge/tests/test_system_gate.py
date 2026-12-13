@@ -24,16 +24,22 @@ Sovereign Airlock gate tests:
 
 import json
 import urllib.parse
+from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+from django.contrib.admin.sites import AdminSite
+from django.db import DatabaseError
 from django.test import Client as TestClient, RequestFactory, TestCase, override_settings
 from django.template.loader import render_to_string
 from django.urls import reverse
 from oidc_provider.models import Client as OIDCClient, ResponseType, RSAKey as OIDCRSAKey
 
-from auth_bridge.models import User
+from auth_bridge.admin import AirlockSettingsAdmin
+from auth_bridge.models import AirlockSettings, User
+from auth_bridge.resilient_cache import cache
 from auth_bridge.tests import _make_did, _sign
+from auth_bridge.views import _airlock_toggles, _did_passes_gate
 
 
 class SovereignAirlockGateTest(TestCase):
@@ -591,3 +597,69 @@ class DisclaimerAuthorizeGateTest(TestCase):
         self.assertTrue(location.startswith("http://testclient/callback/"))
         code = urllib.parse.parse_qs(urllib.parse.urlparse(location).query).get("code", [None])[0]
         self.assertIsNotNone(code)
+
+class HybridAirlockToggleTest(TestCase):
+    def setUp(self) -> None:
+        cache.clear()
+        self.factory = RequestFactory()
+
+    def _request(self):
+        request = self.factory.get("/auth/login/")
+        request.session = {}
+        return request
+
+    def test_sovereign_open_managed_gated_matrix(self) -> None:
+        AirlockSettings.objects.create(sovereign_gate_enabled=False, managed_gate_enabled=True)
+        cache.clear()
+        with override_settings(SYSTEM_GATE_ENABLED=True, ADMIN_DID="did:key:unrelated-admin"):
+            self.assertTrue(_did_passes_gate(self._request(), "did:key:stranger"))
+            self.assertFalse(_did_passes_gate(self._request(), "did:web:iyou.me:user:stranger"))
+            sovereign_user = User(custodial_did="did:web:iyou.me:user:abc", account_tier="sovereign", is_sovereign=True)
+            self.assertTrue(_did_passes_gate(self._request(), "did:web:iyou.me:user:abc", user=sovereign_user))
+
+    def test_managed_open_sovereign_gated_matrix(self) -> None:
+        AirlockSettings.objects.create(sovereign_gate_enabled=True, managed_gate_enabled=False)
+        cache.clear()
+        with override_settings(SYSTEM_GATE_ENABLED=True, ADMIN_DID="did:key:unrelated-admin"):
+            self.assertFalse(_did_passes_gate(self._request(), "did:key:stranger"))
+            self.assertTrue(_did_passes_gate(self._request(), "did:web:iyou.me:user:stranger"))
+
+    def test_system_gate_disabled_overrides_airlock_settings(self) -> None:
+        AirlockSettings.objects.create(sovereign_gate_enabled=True, managed_gate_enabled=True)
+        cache.clear()
+        with override_settings(SYSTEM_GATE_ENABLED=False):
+            self.assertEqual(_airlock_toggles(), {"sovereign": False, "managed": False})
+            self.assertTrue(_did_passes_gate(self._request(), "did:key:stranger"))
+            self.assertTrue(_did_passes_gate(self._request(), "did:web:iyou.me:user:stranger"))
+
+    def test_airlock_toggles_cached_with_timeout_30(self) -> None:
+        AirlockSettings.objects.create(sovereign_gate_enabled=False, managed_gate_enabled=True)
+        cache.clear()
+        with override_settings(SYSTEM_GATE_ENABLED=True):
+            with patch.object(cache, "set", wraps=cache.set) as mock_set:
+                toggles = _airlock_toggles()
+            self.assertEqual(toggles, {"sovereign": False, "managed": True})
+            mock_set.assert_called_once_with(
+                "airlock:settings:v1",
+                {"sovereign": False, "managed": True},
+                timeout=30,
+            )
+            self.assertEqual(cache.get("airlock:settings:v1"), toggles)
+
+    def test_admin_save_model_invalidates_toggles_cache(self) -> None:
+        row = AirlockSettings.objects.create(sovereign_gate_enabled=True, managed_gate_enabled=True)
+        cache.set("airlock:settings:v1", {"sovereign": True, "managed": True}, timeout=30)
+        admin_user = User.objects.create_user(email="airlock-admin@example.com")
+        request = self.factory.post("/admin/auth_bridge/airlocksettings/1/change/")
+        request.user = admin_user
+        row.managed_gate_enabled = False
+        AirlockSettingsAdmin(AirlockSettings, AdminSite()).save_model(request, row, form=None, change=True)
+        self.assertIsNone(cache.get("airlock:settings:v1"))
+        row.refresh_from_db()
+        self.assertEqual(row.updated_by, admin_user)
+
+    def test_airlock_toggles_database_error_fails_closed(self) -> None:
+        cache.clear()
+        with override_settings(SYSTEM_GATE_ENABLED=True):
+            with patch.object(AirlockSettings.objects, "get_or_create", side_effect=DatabaseError("down")):
+                self.assertEqual(_airlock_toggles(), {"sovereign": True, "managed": True})

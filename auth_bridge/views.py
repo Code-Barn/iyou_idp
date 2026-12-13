@@ -33,12 +33,14 @@ from django.contrib import messages
 from django.conf import settings as django_settings
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
+from django.db import DatabaseError
 import requests
 import secrets
 
 from typing import Any
 from .models import (
     VALID_DERIVATION_LEVELS,
+    AirlockSettings,
     User,
     normalize_nostr_pubkey_hex,
     validate_derivation_level,
@@ -49,6 +51,7 @@ from .invite_tokens import InviteTokenError, parse_token_input, verify_invite_to
 from .jcs import canonicalize_jcs_bytes, canonicalize_signed_document
 from .middleware import apply_sec008_headers
 from .resilient_cache import cache
+from .throttles import _client_ip, rate_limited_response, record_otp_failure, throttle_exceeded
 from apps.core.dids import generate_custodial_did
 import uuid
 import json
@@ -316,8 +319,24 @@ def _resolve_post_auth_redirect(
     return (wun_target or "").strip() or _get_default_wun_landing_url()
 
 
-def _gate_enabled():
+def _gate_enabled() -> bool:
     return bool(getattr(django_settings, "SYSTEM_GATE_ENABLED", True))
+
+
+def _airlock_toggles() -> dict[str, bool]:
+    if not _gate_enabled():
+        return {"sovereign": False, "managed": False}
+    cached_toggles = cache.get("airlock:settings:v1")
+    if isinstance(cached_toggles, dict) and "sovereign" in cached_toggles and "managed" in cached_toggles:
+        return {"sovereign": bool(cached_toggles["sovereign"]), "managed": bool(cached_toggles["managed"])}
+    try:
+        row, _created = AirlockSettings.objects.get_or_create(pk=1)
+    except DatabaseError:
+        logger.warning("AirlockSettings load failed; failing closed to gated tiers", exc_info=True)
+        return {"sovereign": True, "managed": True}
+    toggles = {"sovereign": bool(row.sovereign_gate_enabled), "managed": bool(row.managed_gate_enabled)}
+    cache.set("airlock:settings:v1", toggles, timeout=30)
+    return toggles
 
 
 def _is_admin_did(did):
@@ -331,25 +350,25 @@ def _beta_allowlisted_did(did):
     return did in allowlist
 
 
-def _has_beta_session(request):
-    return bool(request.session.get("beta_access", False))
+def _has_beta_session(request) -> bool:
+    session = getattr(request, "session", None)
+    return bool(session.get("beta_access", False)) if session is not None else False
 
 
-def _did_passes_gate(request, did):
-    """
-    Sovereign Airlock check: True when the authenticating DID may proceed.
-
-    The gate is open for ADMIN_DID, pre-approved beta DIDs, and any session
-    that redeemed a valid invite key. When SYSTEM_GATE_ENABLED is False the
-    airlock is fully open and every DID authenticates unhindered.
-    """
-    if not _gate_enabled():
-        return True
+def _did_passes_gate(request, did: str, user: Any = None) -> bool:
     if _is_admin_did(did):
         return True
     if _beta_allowlisted_did(did):
         return True
-    return _has_beta_session(request)
+    if _has_beta_session(request):
+        return True
+    if user is not None:
+        tier = "sovereign" if (getattr(user, "is_sovereign", False) or getattr(user, "account_tier", "") == "sovereign") else "managed"
+    elif (did or "").startswith("did:key:"):
+        tier = "sovereign"
+    else:
+        tier = "managed"
+    return not _airlock_toggles()[tier]
 
 
 def _redact_invite_submission(raw: str) -> str:
@@ -407,12 +426,8 @@ def _render_beta_gate(request, did=None, next_url=None, verified_did=None):
     return render(request, "auth_bridge/beta_gate.html", context, status=403)
 
 
-def _gate_response(request, did, next_url=None):
-    """
-    Return a rendered beta gate response when *did* is airlocked, otherwise
-    None so the caller can proceed with normal authentication.
-    """
-    if _did_passes_gate(request, did):
+def _gate_response(request, did, next_url=None, user: Any = None):
+    if _did_passes_gate(request, did, user=user):
         return None
     logger.warning("SYSTEM GATE: blocked authentication for DID %s", did)
     if hasattr(request, "session"):
@@ -614,6 +629,11 @@ def verify_signature(request):
         if isinstance(challenge, str):
             challenge = challenge.strip().lower()
         next_url = data.get('next_url', DEFAULT_NEXT_URL)
+
+        if throttle_exceeded(request, "vp_verify_ip", 10, 60, _client_ip(request)) or (
+            isinstance(challenge, str) and challenge and throttle_exceeded(request, "vp_verify_ch", 5, 60, challenge)
+        ):
+            return rate_limited_response(60)
 
         if not vp_json or not challenge:
             return JsonResponse({
@@ -900,6 +920,8 @@ class ChallengeView(View):
         Returns:
             JsonResponse: Contains the challenge UUID.
         """
+        if throttle_exceeded(request, "challenge_ip", 20, 60, _client_ip(request)):
+            return rate_limited_response(60)
         challenge_uuid = str(uuid.uuid4())
         try:
             data = json.loads(request.body) if request.body else {}
@@ -955,6 +977,11 @@ def mobile_verify_signature(request):
         challenge = body.get('challenge')
         if isinstance(challenge, str):
             challenge = challenge.strip().lower()
+
+        if throttle_exceeded(request, "vp_verify_ip", 10, 60, _client_ip(request)) or (
+            isinstance(challenge, str) and challenge and throttle_exceeded(request, "vp_verify_ch", 5, 60, challenge)
+        ):
+            return rate_limited_response(60)
 
         if not vp_json or not challenge:
             return JsonResponse(
@@ -1232,6 +1259,13 @@ class ChallengeEmailView(View):
         raw_next = data.get("next_url") or data.get("next") or ""
         next_url = raw_next if _is_safe_public_redirect(raw_next) else DEFAULT_NEXT_URL
 
+        if (
+            throttle_exceeded(request, "email_challenge_addr_5m", 3, 300, email)
+            or throttle_exceeded(request, "email_challenge_addr_day", 10, 86400, email)
+            or throttle_exceeded(request, "email_challenge_ip_hr", 20, 3600, _client_ip(request))
+        ):
+            return rate_limited_response(300)
+
         otp = "".join(secrets.choice("0123456789") for _ in range(6))
         token = secrets.token_urlsafe(32)
 
@@ -1335,6 +1369,7 @@ class VerifyEmailView(View):
                 matched = True
 
         if not matched:
+            record_otp_failure("otp_fails", email, f"email_otp:{email}")
             return JsonResponse({"error": "Invalid verification code."}, status=400)
 
         # Single-use semantics: delete cache keys on match
@@ -1372,13 +1407,11 @@ class VerifyEmailView(View):
             ensure_identity_key_seed(user.custodial_did)
             logger.info("EMAIL OTP USER PROVISIONED: email=%s did=%s", email, did)
 
-        # Managed email OTP proof-of-control grants session beta access
-        if hasattr(request, "session"):
+        user = evaluate_sovereign_admin_posture(user)
+        if hasattr(request, "session") and _did_passes_gate(request, user.custodial_did, user=user):
             request.session["beta_access"] = True
 
-        # Security Posture & Gate Interlocking
-        user = evaluate_sovereign_admin_posture(user)
-        gate_resp = _gate_response(request, user.custodial_did, next_url)
+        gate_resp = _gate_response(request, user.custodial_did, next_url, user=user)
         if gate_resp is not None:
             if is_get:
                 return gate_resp
@@ -2009,9 +2042,9 @@ class SovereignAuthorizeView(AuthorizeView):
                     status=403,
                 )
 
-            if prompt_none and not _did_passes_gate(request, request.user.custodial_did):
+            if prompt_none and not _did_passes_gate(request, request.user.custodial_did, user=request.user):
                 return _prompt_none_redirect(request, "interaction_required")
-            gate_resp = _gate_response(request, request.user.custodial_did)
+            gate_resp = _gate_response(request, request.user.custodial_did, user=request.user)
             if gate_resp is not None:
                 return gate_resp
 
@@ -2146,6 +2179,9 @@ def redeem_beta_invite(request):
     if not next_url and hasattr(request, "session"):
         next_url = request.session.get('verified_pending_next_url', '')
     next_url = next_url or _default_next_for(request)
+
+    if (invite_key or did) and throttle_exceeded(request, "airlock_redeem_ip", 20, 60, _client_ip(request)):
+        return rate_limited_response(60)
 
     token = None
     token_error = None

@@ -516,7 +516,7 @@ class OAuthCallbackView(View):
         is_new_user: bool = False,
     ) -> HttpResponse:
         from .views import _gate_response, _resolve_post_auth_redirect
-        gate_resp = _gate_response(request, user.custodial_did)
+        gate_resp = _gate_response(request, user.custodial_did, user=user)
         if gate_resp is not None:
             return gate_resp
 

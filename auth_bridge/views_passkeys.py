@@ -39,6 +39,7 @@ from fido2.utils import websafe_encode
 
 from .backend import evaluate_sovereign_admin_posture
 from .models import PasskeyCredential, User
+from .throttles import _client_ip, rate_limited_response, throttle_exceeded
 from .passkeys import (
     AttestedCredentialData,
     begin_authentication,
@@ -154,6 +155,8 @@ def passkey_register_complete(request: HttpRequest) -> HttpResponse:
 @csrf_exempt
 @require_POST
 def passkey_authenticate_begin(request: HttpRequest) -> HttpResponse:
+    if throttle_exceeded(request, "passkey_begin_ip", 20, 60, _client_ip(request)):
+        return rate_limited_response(60)
     options, state = begin_authentication(None)
     ceremony_id = _store_ceremony("auth", {"state": state})
     return JsonResponse({"ceremony_id": ceremony_id, **options})
@@ -234,7 +237,7 @@ def passkey_authenticate_complete(request: HttpRequest) -> HttpResponse:
 
     safe_next = next_url if (next_url and _is_safe_public_redirect(next_url)) else DEFAULT_NEXT_URL
 
-    gate_resp = _gate_response(request, user.custodial_did, safe_next)
+    gate_resp = _gate_response(request, user.custodial_did, safe_next, user=user)
     if gate_resp is not None:
         return gate_resp
 

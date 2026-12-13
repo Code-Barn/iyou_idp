@@ -182,6 +182,7 @@ class SignatureAndNonceAuditTest(TestCase):
     """Verify challenge expiration, nonce checks, and replay defense."""
 
     def setUp(self):
+        views_cache.clear()
         self.client = TestClient()
         self.private_key = ed25519.Ed25519PrivateKey.generate()
         pub_bytes = self.private_key.public_key().public_bytes(
@@ -337,6 +338,7 @@ class CanonicalJcsSignatureVerificationTest(TestCase):
     """
 
     def setUp(self):
+        views_cache.clear()
         self.client = TestClient()
         self.live_vp = {
             "@context": ["https://www.w3.org/2018/credentials/v1"],

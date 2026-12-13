@@ -48,6 +48,7 @@ env = environ.Env(
     IDP_OPERATOR_CONTACT=(str, ""),
     ADMIN_DID=(str, "did:key:z6MkujsSdMm1j7QqUNaZo8U8kkcJNfFNikUQYJzmZX4wwgND"),
     SYSTEM_GATE_ENABLED=(bool, True),
+    IDP_TRUST_X_FORWARDED_FOR=(bool, False),
     BETA_ACCESS_ALLOWLIST=(list, []),
     BETA_INVITE_KEYS=(list, []),
     IDP_VAULT_ADDR=(str, "http://127.0.0.1:8200"),
@@ -168,7 +169,8 @@ IDP_OPERATOR_CONTACT = env.str("IDP_OPERATOR_CONTACT", default="")
 # or sessions that redeemed a valid invite key (BETA_INVITE_KEYS) may
 # authenticate. Unauthorized public logins are redirected to the beta gate.
 # ──────────────────────────────────────────────────────────────────────────────
-SYSTEM_GATE_ENABLED = env("SYSTEM_GATE_ENABLED")
+SYSTEM_GATE_ENABLED = env.bool("SYSTEM_GATE_ENABLED", default=True)
+IDP_TRUST_X_FORWARDED_FOR = env.bool("IDP_TRUST_X_FORWARDED_FOR", default=False)
 BETA_ACCESS_ALLOWLIST = env("BETA_ACCESS_ALLOWLIST")
 BETA_INVITE_KEYS = env("BETA_INVITE_KEYS")
 
