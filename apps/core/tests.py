@@ -32,7 +32,7 @@ class EcosystemReleasesContextProcessorTest(TestCase):
         request = self.rf.get("/")
         data = ecosystem_releases(request)
         self.assertEqual(data["IYOU_HOME_GITHUB_REPO"], "https://github.com/Code-Barn/iyou_home")
-        self.assertEqual(data["IYOU_HOME_FALLBACK_TAG"], "v0.2.21")
+        self.assertEqual(data["IYOU_HOME_FALLBACK_TAG"], "v0.2.22")
 
     def test_context_processor_registered_in_settings(self):
         cp_list = settings.TEMPLATES[0]["OPTIONS"]["context_processors"]
@@ -69,46 +69,46 @@ class EcosystemReleasesContextProcessorTest(TestCase):
         self.assertIn('id="dl-ipfs"', html)
 
         self.assertIn(
-            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.21/iyou-home_0.2.21_x64-setup.exe",
+            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.22/iyou-home_0.2.22_x64-setup.exe",
             html,
         )
         self.assertIn(
-            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.21/iyou-home_0.2.21_x64.dmg",
+            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.22/iyou-home_0.2.22_x64.dmg",
             html,
         )
         self.assertIn(
-            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.21/iyou-home_0.2.21_amd64.deb",
+            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.22/iyou-home_0.2.22_amd64.deb",
             html,
         )
         self.assertIn(
-            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.21/iyou-home_0.2.21_amd64.AppImage",
+            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.22/iyou-home_0.2.22_amd64.AppImage",
             html,
         )
         self.assertIn(
-            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.21/iyou-home-0.2.21-1.x86_64.rpm",
+            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.22/iyou-home-0.2.22-1.x86_64.rpm",
             html,
         )
         self.assertIn(
-            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.21/iyou-home_0.2.21.torrent",
+            "https://github.com/Code-Barn/iyou_home/releases/download/v0.2.22/iyou-home_0.2.22.torrent",
             html,
         )
         self.assertIn(
-            "https://ipfs.io/ipfs/QmbMbbwQZrakJR1zV22oBxa8Udd8TDUjwTkKxu6HLsK8Ms/", html
+            "https://ipfs.io/ipfs/QmdqE8DJTqkzARTomDVsNgw7vY78nveomCG6sG6E8BPhgw/", html
         )
-        self.assertIn("8f771b3fb1744b6bd1d12b79e39cb9916f358be9", html)
+        self.assertIn("81c9ca1d8572fcbb8a5f18e4ee9576bc03f8a3c4", html)
 
         expected_sha256 = {
-            "iyou-home_0.2.21_x64-setup.exe": (
-                "a3e0741ae186641d73dc44b355ecb57d3e38ce5400e261b11240f9a8b99ae8a9"
+            "iyou-home_0.2.22_x64-setup.exe": (
+                "02bd5119878ecf28b988aecf1eec31c13b76ebc41fa72dfe7aa55cc107e29d3b"
             ),
-            "iyou-home_0.2.21_x64.dmg": (
-                "b34f34ae39d7043401d2c232e0c241ec4ce662d2094285cb7cec079f42933455"
+            "iyou-home_0.2.22_x64.dmg": (
+                "d01dde34ea4f7ecf2005731b3951ab50169dfabbcd1b5a13ebc509a48a7f9998"
             ),
-            "iyou-home_0.2.21_amd64.deb": (
-                "b86dd2ec150e5b1e643b277f520915c181ee925d0b625d309e0950f25570fb87"
+            "iyou-home_0.2.22_amd64.deb": (
+                "c645a33665362fd18f901a29d00b120820fb27c8dc939f51cb1eeb96e0c3a47c"
             ),
-            "iyou-home_0.2.21_amd64.AppImage": (
-                "59d93337e33b77727c9b733fa23ada6fd2337f75e66158609e1019b3c8a418f6"
+            "iyou-home_0.2.22_amd64.AppImage": (
+                "7bb008fc26b8c0aa55f5febbf42ad2cf9e8970d19b3e9886c216fedc86968d93"
             ),
         }
         for asset, digest in expected_sha256.items():
