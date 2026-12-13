@@ -1661,11 +1661,17 @@ class LoginPageView(View):
 
         # Not authenticated — render the standard login page.
         next_url = next_url or DEFAULT_NEXT_URL
+        ua = request.META.get("HTTP_USER_AGENT", "")
+        is_mobile = request.META.get("HTTP_SEC_CH_UA_MOBILE") == "?1" or any(
+            token in ua for token in ("Android", "iPhone", "iPad", "iPod", "Mobile")
+        )
+        active_tab = "" if "tab" in request.GET else ("community" if is_mobile else "desktop")
         context = {
             'next_url': next_url,
             'home_ws_url': django_settings.IDP_HOME_WS_URL,
             'wun_url': django_settings.IDP_WUN_URL,
             'idp_base_url': django_settings.IDP_BASE_URL,
+            'active_tab': active_tab,
         }
         response = render(request, 'auth_bridge/login.html', context)
         response["Pragma"] = "no-cache"

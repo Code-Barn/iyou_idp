@@ -121,6 +121,19 @@
         <div id="tab-pane-2" class="tab-pane hidden">
             {% include 'auth_bridge/_tab_managed.html' %}
         </div>
+
+        <div class="mt-6 pt-4 border-t border-gray-200 text-center">
+            <button id="passkey-auth-btn"
+                    class="text-indigo-600 hover:text-indigo-800 text-sm font-medium transition-colors">
+                🔑 Sign in with Passkey
+            </button>
+            <div id="passkey-notice"
+                 class="hidden mt-2 text-xs font-medium text-amber-600 transition-opacity"
+                 role="status" aria-live="polite"></div>
+            <p class="mt-2 text-xs text-gray-500">
+                Passkeys unlock a browser session for any account tier, while creating a sovereign key or signing enclave actions uses iyou_home or iyou_mobile.
+            </p>
+        </div>
     </div>
 
     <div class="mt-4 text-center max-w-md w-full">
@@ -978,10 +991,12 @@
             const params = new URLSearchParams(window.location.search);
             const hash = window.location.hash.replace('#', '');
             const tabParam = params.get('tab') || hash;
+            const serverActiveTab = "{{ active_tab|escapejs }}";
 
-            let activeIdx = 0;
+            let activeIdx = serverActiveTab === 'community' ? 1 : 0;
             if (tabParam === 'managed' || tabParam === '2') activeIdx = 2;
             else if (tabParam === 'community' || tabParam === '1') activeIdx = 1;
+            else if (tabParam === 'desktop' || tabParam === '0') activeIdx = 0;
 
             function activateTab(idx) {
                 tabBtns.forEach(b => {

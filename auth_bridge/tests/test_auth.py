@@ -640,6 +640,72 @@ class PassiveLoginLoadAndExplicitActionTest(TestCase):
         self.assertIn("deepLinkBtn.href = oobUri;", html)
 
 
+class DeviceAwareLoginTabAndPasskeyFooterTest(TestCase):
+    def setUp(self) -> None:
+        self.client = TestClient()
+        self.login_url = reverse("auth_bridge:login")
+        self.mobile_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+        self.desktop_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+
+    def test_mobile_user_agent_defaults_to_community_tab(self) -> None:
+        response = self.client.get(self.login_url, HTTP_USER_AGENT=self.mobile_ua)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["active_tab"], "community")
+        self.assertIn('const serverActiveTab = "community";', response.content.decode("utf-8"))
+
+    def test_sec_ch_ua_mobile_defaults_to_community_tab(self) -> None:
+        response = self.client.get(
+            self.login_url,
+            HTTP_USER_AGENT=self.desktop_ua,
+            HTTP_SEC_CH_UA_MOBILE="?1",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["active_tab"], "community")
+
+    def test_desktop_user_agent_defaults_to_desktop_tab(self) -> None:
+        response = self.client.get(self.login_url, HTTP_USER_AGENT=self.desktop_ua)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["active_tab"], "desktop")
+        self.assertIn('const serverActiveTab = "desktop";', response.content.decode("utf-8"))
+
+    def test_explicit_tab_param_is_never_overridden_by_device_default(self) -> None:
+        cases = [
+            (f"{self.login_url}?tab=managed", {"HTTP_USER_AGENT": self.mobile_ua}),
+            (f"{self.login_url}?tab=desktop", {"HTTP_USER_AGENT": self.mobile_ua}),
+            (f"{self.login_url}?tab=community", {"HTTP_USER_AGENT": self.desktop_ua}),
+        ]
+        for url, kwargs in cases:
+            with self.subTest(url=url):
+                response = self.client.get(url, **kwargs)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.context["active_tab"], "")
+                html = response.content.decode("utf-8")
+                self.assertIn('const serverActiveTab = "";', html)
+                self.assertIn(
+                    "else if (tabParam === 'desktop' || tabParam === '0') activeIdx = 0;",
+                    html,
+                )
+
+    def test_passkey_sign_in_rendered_once_at_card_bottom_on_desktop_default(self) -> None:
+        response = self.client.get(self.login_url, HTTP_USER_AGENT=self.desktop_ua)
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode("utf-8")
+        self.assertEqual(html.count('id="passkey-auth-btn"'), 1)
+        self.assertEqual(html.count('id="passkey-notice"'), 1)
+        self.assertGreater(
+            html.index('id="passkey-auth-btn"'),
+            html.index('id="tab-pane-2"'),
+        )
+        self.assertGreater(
+            html.index('id="passkey-notice"'),
+            html.index('id="tab-pane-2"'),
+        )
+        self.assertIn(
+            "Passkeys unlock a browser session for any account tier, while creating a sovereign key or signing enclave actions uses iyou_home or iyou_mobile.",
+            html,
+        )
+
+
 class SSOHintCookieTest(TestCase):
     def setUp(self):
         self.factory = RequestFactory()
