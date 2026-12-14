@@ -89,6 +89,7 @@ env = environ.Env(
             "https://muse.iyou.me",
             "https://hear.iyou.me",
             "https://file.iyou.me",
+            "https://noti.iyou.me",
             "http://127.0.0.1:8029",
             "http://localhost:8029",
             "http://127.0.0.1:8030",

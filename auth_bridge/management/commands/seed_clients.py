@@ -377,11 +377,26 @@ SATELLITES = [
             "http://127.0.0.1:8033/",
         ],
     },
+    {
+        "client_id": "iyou-noti-satellite-client",
+        "name": "iyou_noti",
+        "redirects": [
+            "https://noti.iyou.me/oidc/callback/",
+            "http://127.0.0.1:8032/oidc/callback/",
+            "http://localhost:8032/oidc/callback/",
+            LOCAL_DEV_FALLBACK,
+        ],
+        "post_logout_redirects": [
+            "https://noti.iyou.me/",
+            "http://127.0.0.1:8032/",
+            "http://localhost:8032/",
+        ],
+    },
 ]
 
 
 class Command(BaseCommand):
-    help = "Provisions fleet-wide OIDC public clients for the 26-satellite ecosystem mesh."
+    help = "Provisions fleet-wide OIDC public clients for the 27-satellite ecosystem mesh."
 
     def handle(self, *args, **options):
         code_response_type, _ = ResponseType.objects.get_or_create(

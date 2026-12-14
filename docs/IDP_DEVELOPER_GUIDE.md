@@ -564,6 +564,7 @@ Satellite clients in the mesh are registered as **public** OIDC clients (no `cli
 | iyou_muse | `iyou-muse-satellite-client` | `https://muse.iyou.me/oidc/callback/` | `http://127.0.0.1:8030/oidc/callback/`, `http://localhost:8030/oidc/callback/` |
 | iyou_hear | `iyou-hear-satellite-client` | `https://hear.iyou.me/oidc/callback/` | `http://127.0.0.1:8031/oidc/callback/`, `http://localhost:8031/oidc/callback/` |
 | iYou File (Zero-Knowledge Transfer) | `iyou-file-satellite-client` | `https://file.iyou.me/oidc/callback/` | `http://127.0.0.1:8033/oidc/callback/`, `http://localhost:8033/oidc/callback/` |
+| iyou_noti | `iyou-noti-satellite-client` | `https://noti.iyou.me/oidc/callback/` | `http://127.0.0.1:8032/oidc/callback/`, `http://localhost:8032/oidc/callback/` |
 
 All satellites also include the standard fallback `http://127.0.0.1:8000/oidc/callback/` for single-port testing environments.
 
