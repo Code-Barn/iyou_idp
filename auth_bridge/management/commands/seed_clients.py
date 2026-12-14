@@ -363,11 +363,25 @@ SATELLITES = [
             "http://localhost:8031/",
         ],
     },
+    {
+        "client_id": "iyou-file-satellite-client",
+        "name": "iYou File (Zero-Knowledge Transfer)",
+        "redirects": [
+            "https://file.iyou.me/oidc/callback/",
+            "http://127.0.0.1:8033/oidc/callback/",
+            "http://localhost:8033/oidc/callback/",
+            LOCAL_DEV_FALLBACK,
+        ],
+        "post_logout_redirects": [
+            "https://file.iyou.me/",
+            "http://127.0.0.1:8033/",
+        ],
+    },
 ]
 
 
 class Command(BaseCommand):
-    help = "Provisions fleet-wide OIDC public clients for the 25-satellite ecosystem mesh."
+    help = "Provisions fleet-wide OIDC public clients for the 26-satellite ecosystem mesh."
 
     def handle(self, *args, **options):
         code_response_type, _ = ResponseType.objects.get_or_create(

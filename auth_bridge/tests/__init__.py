@@ -654,7 +654,7 @@ class SatelliteRosterTest(TestCase):
         from oidc_provider.models import Client as OIDCClient
 
         call_command("seed_clients")
-        self.assertEqual(OIDCClient.objects.count(), 25)
+        self.assertEqual(OIDCClient.objects.count(), 26)
 
         help_client = OIDCClient.objects.get(client_id="iyou-help-satellite-client")
         self.assertEqual(help_client.name, "iyou_help (Mutual Aid)")
@@ -763,16 +763,31 @@ class SatelliteRosterTest(TestCase):
         self.assertIn("http://127.0.0.1:8031/", hear_client.post_logout_redirect_uris)
         self.assertIn("http://localhost:8031/", hear_client.post_logout_redirect_uris)
 
+        file_client = OIDCClient.objects.get(client_id="iyou-file-satellite-client")
+        self.assertEqual(file_client.name, "iYou File (Zero-Knowledge Transfer)")
+        self.assertEqual(file_client.client_type, "public")
+        self.assertEqual(file_client.client_secret, "")
+        self.assertEqual(file_client.jwt_alg, "RS256")
+        self.assertFalse(file_client.require_consent)
+        self.assertTrue(file_client.reuse_consent)
+        self.assertEqual(file_client.scope, ["openid", "profile", "email"])
+        self.assertIn("code", [rt.value for rt in file_client.response_types.all()])
+        self.assertIn("https://file.iyou.me/oidc/callback/", file_client.redirect_uris)
+        self.assertIn("http://127.0.0.1:8033/oidc/callback/", file_client.redirect_uris)
+        self.assertIn("http://localhost:8033/oidc/callback/", file_client.redirect_uris)
+        self.assertIn("https://file.iyou.me/", file_client.post_logout_redirect_uris)
+        self.assertIn("http://127.0.0.1:8033/", file_client.post_logout_redirect_uris)
+
         # Verify idempotency by running seed_clients a second time
         call_command("seed_clients")
-        self.assertEqual(OIDCClient.objects.count(), 25)
+        self.assertEqual(OIDCClient.objects.count(), 26)
 
     def test_all_clients_permit_root_post_logout_redirect(self):
         from django.core.management import call_command
         from oidc_provider.models import Client as OIDCClient
 
         call_command("seed_clients")
-        self.assertEqual(OIDCClient.objects.count(), 25)
+        self.assertEqual(OIDCClient.objects.count(), 26)
         for client in OIDCClient.objects.all():
             self.assertIn("https://iyou.me/", client.post_logout_redirect_uris)
 
