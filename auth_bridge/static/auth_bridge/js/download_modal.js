@@ -12,8 +12,8 @@
 
   var CACHE_KEY = 'iyou_home_latest_release_v2';
   var GITHUB_API_URL = 'https://api.github.com/repos/Code-Barn/iyou_home/releases/latest';
-  var IPFS_FALLBACK_URL = 'https://ipfs.io/ipfs/QmdqE8DJTqkzARTomDVsNgw7vY78nveomCG6sG6E8BPhgw/';
-  var MAGNET_FALLBACK_URI = 'magnet:?xt=urn:btih:81c9ca1d8572fcbb8a5f18e4ee9576bc03f8a3c4&dn=iyou-home_0.2.22&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fopen.demonii.com%3A1337%2Fannounce&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&ws=https%3A%2F%2Fgithub.com%2FCode-Barn%2Fiyou_home%2Freleases%2Fdownload%2Fv0.2.22%2F';
+  var IPFS_FALLBACK_URL = 'https://ipfs.io/ipfs/QmSKGABrEd6LkNQVFK7mQQ3u12niTXRowwafxR3WH8723b/';
+  var MAGNET_FALLBACK_URI = 'magnet:?xt=urn:btih:1d16a8b827069723dee93d6e53afc6d46af78c79&dn=iyou-home_0.2.24&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fopen.demonii.com%3A1337%2Fannounce&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&ws=https%3A%2F%2Fgithub.com%2FCode-Barn%2Fiyou_home%2Freleases%2Fdownload%2Fv0.2.24%2F';
 
   function detectOS() {
     var ua = navigator.userAgent || navigator.platform || '';
